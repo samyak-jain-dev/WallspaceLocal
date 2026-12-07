@@ -16,6 +16,8 @@ public actor LocalLibraryStore {
     private let metadataProbe: any MediaMetadataProbing
     private let logger: AppLogger?
     private var document: LibraryDocument?
+    private var isMutatingDocument = false
+    private var documentWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         paths: StoragePaths,
@@ -30,21 +32,30 @@ public actor LocalLibraryStore {
     }
 
     public func load() async -> LibraryDocument {
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
         let loaded = await persistence.load(LibraryDocument.self, from: paths.libraryFileURL, default: .default)
         self.document = loaded
         return loaded
     }
 
     public func allItems() async -> [WallpaperItem] {
-        await ensureLoaded().items
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+        return await ensureLoadedLocked().items
     }
 
     public func customCategories() async -> [String] {
-        await ensureLoaded().customCategories
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+        return await ensureLoadedLocked().customCategories
     }
 
     public func excludedWatchedPaths() async -> [String] {
-        await ensureLoaded().excludedWatchedPaths
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+        return await ensureLoadedLocked().excludedWatchedPaths
     }
 
     public func importCopy(
@@ -96,10 +107,13 @@ public actor LocalLibraryStore {
             availability: .available
         )
 
-        var doc = await ensureLoaded()
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
         doc.items.append(item)
         do {
-            try await saveDocument(doc)
+            try await saveDocumentLocked(doc)
         } catch {
             try? fileManager.removeItem(at: destinationURL)
             throw error
@@ -120,19 +134,26 @@ public actor LocalLibraryStore {
         }
 
         let canonicalFilePath = MediaFileSupport.canonicalPath(for: fileURL)
-        let initialDoc = await ensureLoaded()
-        if let existing = initialDoc.items.first(where: { $0.filePath == canonicalFilePath }) {
+        await acquireDocumentLock()
+        let initialDoc = await ensureLoadedLocked()
+        if let existing = initialDoc.items.first(where: { $0.filePath == canonicalFilePath }),
+           existing.availability == .available {
+            releaseDocumentLock()
             return existing
         }
+        releaseDocumentLock()
 
         let metadata = try await metadataProbe.probe(url: fileURL)
 
-        var doc = await ensureLoaded()
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
         if let existingIndex = doc.items.firstIndex(where: { $0.filePath == canonicalFilePath }) {
             if doc.items[existingIndex].availability != .available {
                 doc.items[existingIndex].availability = .available
                 doc.items[existingIndex].metadata = metadata
-                try await saveDocument(doc)
+                try await saveDocumentLocked(doc)
             }
             return doc.items[existingIndex]
         }
@@ -160,12 +181,14 @@ public actor LocalLibraryStore {
         )
 
         doc.items.append(item)
-        try await saveDocument(doc)
+        try await saveDocumentLocked(doc)
         return item
     }
 
     public func scanWatchedFolders(_ roots: [URL]) async -> [WallpaperItem] {
-        let snapshot = await ensureLoaded()
+        await acquireDocumentLock()
+        let snapshot = await ensureLoadedLocked()
+        releaseDocumentLock()
         let excludedPaths = Set(snapshot.excludedWatchedPaths.map {
             MediaFileSupport.canonicalPath(for: URL(fileURLWithPath: $0))
         })
@@ -246,7 +269,10 @@ public actor LocalLibraryStore {
             }
         }
 
-        var doc = await ensureLoaded()
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
         let currentExcluded = Set(doc.excludedWatchedPaths.map {
             MediaFileSupport.canonicalPath(for: URL(fileURLWithPath: $0))
         })
@@ -282,7 +308,7 @@ public actor LocalLibraryStore {
 
         if didMutate {
             do {
-                try await saveDocument(doc)
+                try await saveDocumentLocked(doc)
             } catch {
                 await logger?.log(
                     .error,
@@ -303,7 +329,10 @@ public actor LocalLibraryStore {
         isExclusive: Bool? = nil,
         isLockscreenExclusive: Bool? = nil
     ) async throws -> WallpaperItem {
-        var doc = await ensureLoaded()
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
         guard let index = doc.items.firstIndex(where: { $0.id == id }) else {
             throw LocalLibraryError.itemNotFound(id)
         }
@@ -333,40 +362,46 @@ public actor LocalLibraryStore {
         }
 
         doc.items[index] = item
-        try await saveDocument(doc)
+        try await saveDocumentLocked(doc)
         return item
     }
 
     public func setLiked(id: UUID, isLiked: Bool) async throws -> WallpaperItem {
-        var doc = await ensureLoaded()
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
         guard let index = doc.items.firstIndex(where: { $0.id == id }) else {
             throw LocalLibraryError.itemNotFound(id)
         }
 
-        let current = doc.items[index]
-        if current.isLiked == isLiked {
-            return current
+        return try await applyLikedStateLocked(isLiked, at: index, in: &doc)
+    }
+
+    func toggleLiked(id: UUID) async throws -> WallpaperItem {
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
+        guard let index = doc.items.firstIndex(where: { $0.id == id }) else {
+            throw LocalLibraryError.itemNotFound(id)
         }
 
-        doc.items[index].isLiked = isLiked
-        if isLiked {
-            doc.items[index].likesCount = max(0, current.likesCount) + 1
-        } else {
-            doc.items[index].likesCount = max(0, current.likesCount - 1)
-        }
-
-        try await saveDocument(doc)
-        return doc.items[index]
+        let nextState = !doc.items[index].isLiked
+        return try await applyLikedStateLocked(nextState, at: index, in: &doc)
     }
 
     public func incrementApplyCount(id: UUID) async throws -> WallpaperItem {
-        var doc = await ensureLoaded()
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
         guard let index = doc.items.firstIndex(where: { $0.id == id }) else {
             throw LocalLibraryError.itemNotFound(id)
         }
 
         doc.items[index].applyCount += 1
-        try await saveDocument(doc)
+        try await saveDocumentLocked(doc)
         return doc.items[index]
     }
 
@@ -376,23 +411,30 @@ public actor LocalLibraryStore {
             throw LocalLibraryError.emptyCategoryName
         }
 
-        var doc = await ensureLoaded()
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
         let alreadyExists = doc.customCategories.contains {
             $0.caseInsensitiveCompare(trimmed) == .orderedSame
         }
         guard !alreadyExists else { return }
 
         doc.customCategories.append(trimmed)
-        try await saveDocument(doc)
+        try await saveDocumentLocked(doc)
     }
 
     public func deleteItem(id: UUID) async throws {
-        var doc = await ensureLoaded()
+        await acquireDocumentLock()
+        defer { releaseDocumentLock() }
+
+        var doc = await ensureLoadedLocked()
         guard let index = doc.items.firstIndex(where: { $0.id == id }) else {
             throw LocalLibraryError.itemNotFound(id)
         }
 
         let item = doc.items.remove(at: index)
+        var managedFileToDelete: URL?
         switch item.sourceKind {
         case .watchedFolder:
             let canonical = MediaFileSupport.canonicalPath(for: URL(fileURLWithPath: item.filePath))
@@ -404,12 +446,15 @@ public actor LocalLibraryStore {
             if isInsideManagedMediaDirectory(item.filePath) {
                 let targetURL = URL(fileURLWithPath: MediaFileSupport.canonicalPath(for: URL(fileURLWithPath: item.filePath)))
                 if FileManager.default.fileExists(atPath: targetURL.path) {
-                    try FileManager.default.removeItem(at: targetURL)
+                    managedFileToDelete = targetURL
                 }
             }
         }
 
-        try await saveDocument(doc)
+        try await saveDocumentLocked(doc)
+        if let managedFileToDelete, FileManager.default.fileExists(atPath: managedFileToDelete.path) {
+            try FileManager.default.removeItem(at: managedFileToDelete)
+        }
     }
 
     public func query(
@@ -421,7 +466,9 @@ public actor LocalLibraryStore {
         sort: SortOption = .recentlyAdded,
         includeOffline: Bool = false
     ) async -> [WallpaperItem] {
-        let items = await ensureLoaded().items
+        await acquireDocumentLock()
+        let items = await ensureLoadedLocked().items
+        releaseDocumentLock()
         let trimmedSearch = search?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCategory = category?.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -483,29 +530,57 @@ public actor LocalLibraryStore {
         }
     }
 
-    private func ensureLoaded() async -> LibraryDocument {
+    private func acquireDocumentLock() async {
+        if isMutatingDocument {
+            await withCheckedContinuation { continuation in
+                documentWaiters.append(continuation)
+            }
+        }
+        isMutatingDocument = true
+    }
+
+    private func releaseDocumentLock() {
+        if !documentWaiters.isEmpty {
+            let next = documentWaiters.removeFirst()
+            next.resume()
+        } else {
+            isMutatingDocument = false
+        }
+    }
+
+    private func ensureLoadedLocked() async -> LibraryDocument {
         if let document {
             return document
         }
         let loaded = await persistence.load(LibraryDocument.self, from: paths.libraryFileURL, default: .default)
-        if let existing = self.document {
-            return existing
-        }
         self.document = loaded
         return loaded
     }
 
-    private func saveDocument(_ updated: LibraryDocument) async throws {
-        let previous = self.document
+    private func saveDocumentLocked(_ updated: LibraryDocument) async throws {
+        try await persistence.save(updated, to: paths.libraryFileURL)
         self.document = updated
-        do {
-            try await persistence.save(updated, to: paths.libraryFileURL)
-        } catch {
-            if self.document == updated {
-                self.document = previous
-            }
-            throw error
+    }
+
+    private func applyLikedStateLocked(
+        _ isLiked: Bool,
+        at index: Int,
+        in doc: inout LibraryDocument
+    ) async throws -> WallpaperItem {
+        let current = doc.items[index]
+        if current.isLiked == isLiked {
+            return current
         }
+
+        doc.items[index].isLiked = isLiked
+        if isLiked {
+            doc.items[index].likesCount = max(0, current.likesCount) + 1
+        } else {
+            doc.items[index].likesCount = max(0, current.likesCount - 1)
+        }
+
+        try await saveDocumentLocked(doc)
+        return doc.items[index]
     }
 
     private func isInsideManagedMediaDirectory(_ filePath: String) -> Bool {

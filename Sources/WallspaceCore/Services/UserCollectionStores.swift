@@ -14,11 +14,7 @@ public actor UserCollectionStores {
     }
 
     public func toggleLike(wallpaperID: UUID, library: LocalLibraryStore) async throws -> Bool {
-        let items = await library.allItems()
-        guard let existing = items.first(where: { $0.id == wallpaperID }) else {
-            throw LocalLibraryError.itemNotFound(wallpaperID)
-        }
-        let updated = try await library.setLiked(id: wallpaperID, isLiked: !existing.isLiked)
+        let updated = try await library.toggleLiked(id: wallpaperID)
         return updated.isLiked
     }
 

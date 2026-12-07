@@ -9,16 +9,22 @@ private enum MockProbeError: Error, Sendable {
 private struct MockMediaMetadataProbe: MediaMetadataProbing {
     let corruptFilenames: Set<String>
     let metadataByFilename: [String: WallpaperMetadata]
+    let probeDelay: Duration?
 
     init(
         corruptFilenames: Set<String> = [],
-        metadataByFilename: [String: WallpaperMetadata] = [:]
+        metadataByFilename: [String: WallpaperMetadata] = [:],
+        probeDelay: Duration? = nil
     ) {
         self.corruptFilenames = corruptFilenames
         self.metadataByFilename = metadataByFilename
+        self.probeDelay = probeDelay
     }
 
     func probe(url: URL) async throws -> WallpaperMetadata {
+        if let probeDelay {
+            try await Task.sleep(for: probeDelay)
+        }
         let filename = url.lastPathComponent
         if corruptFilenames.contains(filename) {
             throw MockProbeError.corruptFile(filename)
@@ -443,5 +449,213 @@ struct LocalLibraryStoreTests {
         try await store.deleteItem(id: first.id)
         #expect(await store.allItems().isEmpty)
         #expect(FileManager.default.fileExists(atPath: starterFile.path))
+    }
+
+    @Test("Concurrent store mutations, background folder scan, and load stay serialized without losing writes")
+    func testConcurrentStoreMutationsAndMixedPriorityScanAndLoadStaySerialized() async throws {
+        let (baseURL, paths) = try makeTemporaryWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let persistence = PersistenceStore(paths: paths, logger: logger)
+        let store = LocalLibraryStore(
+            paths: paths,
+            persistence: persistence,
+            metadataProbe: MockMediaMetadataProbe(probeDelay: .milliseconds(5)),
+            logger: logger
+        )
+
+        let seedURL = baseURL.appendingPathComponent("Seed/seed_item.mp4")
+        try writeTempFile(at: seedURL, contents: "seed")
+        let seed = try await store.importCopy(from: seedURL, category: "Abstract", tags: ["seed"])
+
+        let watchedRoot = baseURL.appendingPathComponent("Watched", isDirectory: true)
+        for index in 0..<6 {
+            try writeTempFile(
+                at: watchedRoot.appendingPathComponent("Nature/watched_\(index).mp4"),
+                contents: "watched-\(index)"
+            )
+        }
+
+        var extraSourceURLs: [URL] = []
+        for index in 0..<5 {
+            let url = baseURL.appendingPathComponent("Extra/extra_\(index).mp4")
+            try writeTempFile(at: url, contents: "extra-\(index)")
+            extraSourceURLs.append(url)
+        }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask(priority: .background) {
+                _ = await store.scanWatchedFolders([watchedRoot])
+            }
+            group.addTask(priority: .utility) {
+                _ = await store.load()
+            }
+            for index in 0..<extraSourceURLs.count {
+                let sourceURL = extraSourceURLs[index]
+                group.addTask(priority: .userInitiated) {
+                    _ = try await store.importCopy(from: sourceURL, category: "Space", tags: ["concurrent"])
+                }
+                group.addTask(priority: .high) {
+                    try await store.addCustomCategory("Category\(index)")
+                }
+                group.addTask(priority: .medium) {
+                    _ = try await store.incrementApplyCount(id: seed.id)
+                }
+            }
+            group.addTask(priority: .userInitiated) {
+                _ = try await store.updateMetadata(id: seed.id, title: "Updated Seed Title")
+            }
+            try await group.waitForAll()
+        }
+
+        let inMemoryItems = await store.allItems()
+        let inMemoryCategories = await store.customCategories()
+
+        #expect(inMemoryItems.count == 1 + 6 + 5)
+        #expect(Set(inMemoryCategories) == Set(["Category0", "Category1", "Category2", "Category3", "Category4"]))
+
+        let updatedSeed = try #require(inMemoryItems.first { $0.id == seed.id })
+        #expect(updatedSeed.title == "Updated Seed Title")
+        #expect(updatedSeed.applyCount == 5)
+
+        let freshStore = LocalLibraryStore(
+            paths: paths,
+            persistence: PersistenceStore(paths: paths, logger: logger),
+            metadataProbe: MockMediaMetadataProbe(),
+            logger: logger
+        )
+        let persistedDoc = await freshStore.load()
+        #expect(persistedDoc.items.count == inMemoryItems.count)
+        #expect(Set(persistedDoc.customCategories) == Set(inMemoryCategories))
+        let persistedSeed = try #require(persistedDoc.items.first { $0.id == seed.id })
+        #expect(persistedSeed.title == "Updated Seed Title")
+        #expect(persistedSeed.applyCount == 5)
+    }
+
+    @Test("Import copy save failure leaves no dangling item in memory or managed copy on disk")
+    func testImportCopySaveFailureLeavesNoDanglingItemOrManagedFile() async throws {
+        let (baseURL, paths) = try makeTemporaryWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let persistence = PersistenceStore(paths: paths, logger: logger)
+        let store = LocalLibraryStore(
+            paths: paths,
+            persistence: persistence,
+            metadataProbe: MockMediaMetadataProbe(),
+            logger: logger
+        )
+
+        let firstURL = baseURL.appendingPathComponent("first.mp4")
+        let secondURL = baseURL.appendingPathComponent("second.mp4")
+        try writeTempFile(at: firstURL, contents: "first")
+        try writeTempFile(at: secondURL, contents: "second")
+
+        let first = try await store.importCopy(from: firstURL)
+
+        // Make appSupportDirectory read-only so persistence.save fails while mediaDirectory stays writable.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: paths.appSupportDirectory.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: paths.appSupportDirectory.path)
+        }
+
+        var didThrow = false
+        do {
+            _ = try await store.importCopy(from: secondURL)
+        } catch {
+            didThrow = true
+        }
+        #expect(didThrow)
+
+        let itemsAfterFailure = await store.allItems()
+        #expect(itemsAfterFailure.map(\.id) == [first.id])
+
+        let mediaContents = try FileManager.default.contentsOfDirectory(atPath: paths.mediaDirectory.path)
+        #expect(mediaContents.count == 1)
+        #expect(FileManager.default.fileExists(atPath: first.filePath))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: paths.appSupportDirectory.path)
+        let persistedAfterFailure = await LocalLibraryStore(
+            paths: paths,
+            persistence: PersistenceStore(paths: paths, logger: logger),
+            metadataProbe: MockMediaMetadataProbe(),
+            logger: logger
+        ).allItems()
+        #expect(persistedAfterFailure.map(\.id) == [first.id])
+    }
+
+    @Test("Concurrent toggleLike calls execute atomically without losing flips")
+    func testConcurrentToggleLikeIsAtomicWithoutLostToggles() async throws {
+        let (baseURL, paths) = try makeTemporaryWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let persistence = PersistenceStore(paths: paths, logger: logger)
+        let store = LocalLibraryStore(
+            paths: paths,
+            persistence: persistence,
+            metadataProbe: MockMediaMetadataProbe(),
+            logger: logger
+        )
+        let collections = UserCollectionStores(paths: paths, persistence: persistence)
+
+        let fileURL = baseURL.appendingPathComponent("toggle_target.mp4")
+        try writeTempFile(at: fileURL)
+        let item = try await store.importCopy(from: fileURL)
+
+        // 20 concurrent toggles from false -> 10 true, 10 false, final state false / 0
+        let evenResults = try await withThrowingTaskGroup(of: Bool.self) { group in
+            for _ in 0..<20 {
+                group.addTask {
+                    try await collections.toggleLike(wallpaperID: item.id, library: store)
+                }
+            }
+            var outcomes: [Bool] = []
+            for try await value in group {
+                outcomes.append(value)
+            }
+            return outcomes
+        }
+
+        #expect(evenResults.count == 20)
+        #expect(evenResults.filter { $0 }.count == 10)
+        #expect(evenResults.filter { !$0 }.count == 10)
+
+        let afterEven = try #require(await store.allItems().first { $0.id == item.id })
+        #expect(afterEven.isLiked == false)
+        #expect(afterEven.likesCount == 0)
+
+        // 11 concurrent toggles from false -> 6 true, 5 false, final state true / 1
+        let oddResults = try await withThrowingTaskGroup(of: Bool.self) { group in
+            for _ in 0..<11 {
+                group.addTask {
+                    try await collections.toggleLike(wallpaperID: item.id, library: store)
+                }
+            }
+            var outcomes: [Bool] = []
+            for try await value in group {
+                outcomes.append(value)
+            }
+            return outcomes
+        }
+
+        #expect(oddResults.count == 11)
+        #expect(oddResults.filter { $0 }.count == 6)
+        #expect(oddResults.filter { !$0 }.count == 5)
+
+        let afterOdd = try #require(await store.allItems().first { $0.id == item.id })
+        #expect(afterOdd.isLiked == true)
+        #expect(afterOdd.likesCount == 1)
+
+        let reloadedStore = LocalLibraryStore(
+            paths: paths,
+            persistence: PersistenceStore(paths: paths, logger: logger),
+            metadataProbe: MockMediaMetadataProbe(),
+            logger: logger
+        )
+        let persistedItem = try #require(await reloadedStore.allItems().first { $0.id == item.id })
+        #expect(persistedItem.isLiked == true)
+        #expect(persistedItem.likesCount == 1)
     }
 }
