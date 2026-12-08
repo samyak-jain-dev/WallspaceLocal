@@ -658,4 +658,93 @@ struct LocalLibraryStoreTests {
         #expect(persistedItem.isLiked == true)
         #expect(persistedItem.likesCount == 1)
     }
+
+    @Test("Import copy rejects directories, symlinks to directories, and missing files before copying")
+    func testImportCopyRejectsDirectoryAndMissingInputsWithoutCopying() async throws {
+        let (baseURL, paths) = try makeTemporaryWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let persistence = PersistenceStore(paths: paths, logger: logger)
+        let store = LocalLibraryStore(
+            paths: paths,
+            persistence: persistence,
+            metadataProbe: MockMediaMetadataProbe(),
+            logger: logger
+        )
+
+        let fakeDirURL = baseURL.appendingPathComponent("fake.mp4", isDirectory: true)
+        try writeTempFile(at: fakeDirURL.appendingPathComponent("nested.mp4"), contents: "nested")
+
+        let realDirURL = baseURL.appendingPathComponent("RealDir", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDirURL, withIntermediateDirectories: true)
+        let symlinkToDirURL = baseURL.appendingPathComponent("alias.mp4", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkToDirURL, withDestinationURL: realDirURL)
+
+        let missingURL = baseURL.appendingPathComponent("missing.mp4", isDirectory: false)
+
+        for invalidSource in [fakeDirURL, symlinkToDirURL, missingURL] {
+            await #expect(throws: LocalLibraryError.unsupportedMediaType(invalidSource)) {
+                _ = try await store.importCopy(from: invalidSource)
+            }
+        }
+
+        let mediaContents = try FileManager.default.contentsOfDirectory(atPath: paths.mediaDirectory.path)
+        #expect(mediaContents.isEmpty)
+        #expect(await store.allItems().isEmpty)
+    }
+
+    @Test("Watched folder scan skips vanished files and returns committed state if persistence save fails")
+    func testWatchedFolderScanSkipsVanishedFilesAndReturnsCommittedStateOnSaveFailure() async throws {
+        let (baseURL, paths) = try makeTemporaryWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        struct VanishingFileProbe: MediaMetadataProbing {
+            func probe(url: URL) async throws -> WallpaperMetadata {
+                try? FileManager.default.removeItem(at: url)
+                return WallpaperMetadata(width: 1920, height: 1080, fileSizeBytes: 128)
+            }
+        }
+
+        let watchedRoot = baseURL.appendingPathComponent("Watched", isDirectory: true)
+        let vanishingURL = watchedRoot.appendingPathComponent("vanishing.mp4", isDirectory: false)
+        try writeTempFile(at: vanishingURL, contents: "vanish")
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let vanishingStore = LocalLibraryStore(
+            paths: paths,
+            persistence: PersistenceStore(paths: paths, logger: logger),
+            metadataProbe: VanishingFileProbe(),
+            logger: logger
+        )
+        let afterVanish = await vanishingStore.scanWatchedFolders([watchedRoot])
+        #expect(afterVanish.isEmpty)
+        #expect(await vanishingStore.allItems().isEmpty)
+
+        // Commit an initial item, then force persistence.save failure during a subsequent scan.
+        let committedSource = baseURL.appendingPathComponent("committed.mp4")
+        try writeTempFile(at: committedSource, contents: "committed")
+        let store = LocalLibraryStore(
+            paths: paths,
+            persistence: PersistenceStore(paths: paths, logger: logger),
+            metadataProbe: MockMediaMetadataProbe(),
+            logger: logger
+        )
+        let committed = try await store.importCopy(from: committedSource)
+
+        let newWatchedURL = watchedRoot.appendingPathComponent("unsaved_new.mp4", isDirectory: false)
+        try writeTempFile(at: newWatchedURL, contents: "unsaved")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: paths.appSupportDirectory.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: paths.appSupportDirectory.path)
+        }
+
+        let scanResult = await store.scanWatchedFolders([watchedRoot])
+        #expect(scanResult.map(\.id) == [committed.id])
+        #expect(await store.allItems().map(\.id) == [committed.id])
+
+        let logs = await logger.readLogs()
+        #expect(logs.contains("[ERROR]"))
+    }
 }

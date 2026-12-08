@@ -7,9 +7,12 @@ import UniformTypeIdentifiers
 
 enum MediaImageIO {
     static func cachedFileExists(at url: URL) -> Bool {
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: url.path) else { return false }
-        let size = (try? fileManager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attrs[.type] as? FileAttributeType,
+              type == .typeRegular else {
+            return false
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         return size > 0
     }
 
@@ -53,7 +56,8 @@ enum MediaImageIO {
         _ cgImage: CGImage,
         to destinationURL: URL,
         type: UTType,
-        jpegQuality: CGFloat = 0.85
+        jpegQuality: CGFloat = 0.85,
+        sourceURL: URL
     ) throws {
         let fileManager = FileManager.default
         let directory = destinationURL.deletingLastPathComponent()
@@ -68,7 +72,7 @@ enum MediaImageIO {
             1,
             nil
         ) else {
-            throw MediaPipelineError.thumbnailGenerationFailed(destinationURL)
+            throw MediaPipelineError.thumbnailGenerationFailed(sourceURL)
         }
 
         let properties: CFDictionary? = (type == .jpeg)
@@ -76,7 +80,7 @@ enum MediaImageIO {
             : nil
         CGImageDestinationAddImage(destination, cgImage, properties)
         guard CGImageDestinationFinalize(destination) else {
-            throw MediaPipelineError.thumbnailGenerationFailed(destinationURL)
+            throw MediaPipelineError.thumbnailGenerationFailed(sourceURL)
         }
 
         try commitTempFile(tempURL, to: destinationURL)
@@ -93,21 +97,34 @@ enum MediaImageIO {
 
     static func commitTempFile(_ tempURL: URL, to destinationURL: URL) throws {
         let fileManager = FileManager.default
-        if cachedFileExists(atPath: destinationURL) {
-            return
+        if let attrs = try? fileManager.attributesOfItem(atPath: destinationURL.path) {
+            let type = attrs[.type] as? FileAttributeType
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            if type == .typeRegular, size > 0 {
+                return
+            }
+            if type != .typeRegular {
+                try fileManager.removeItem(at: destinationURL)
+            } else {
+                _ = try fileManager.replaceItemAt(destinationURL, withItemAt: tempURL)
+                return
+            }
         }
+
         do {
             try fileManager.moveItem(at: tempURL, to: destinationURL)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
-            if cachedFileExists(atPath: destinationURL) {
+            if cachedFileExists(at: destinationURL) {
                 return
             }
-            _ = try fileManager.replaceItemAt(destinationURL, withItemAt: tempURL)
+            if let attrs = try? fileManager.attributesOfItem(atPath: destinationURL.path),
+               (attrs[.type] as? FileAttributeType) != .typeRegular {
+                try fileManager.removeItem(at: destinationURL)
+                try fileManager.moveItem(at: tempURL, to: destinationURL)
+            } else {
+                _ = try fileManager.replaceItemAt(destinationURL, withItemAt: tempURL)
+            }
         }
-    }
-
-    private static func cachedFileExists(atPath destinationURL: URL) -> Bool {
-        cachedFileExists(at: destinationURL)
     }
 }
 
@@ -119,6 +136,13 @@ public actor ThumbnailGenerator {
     }
 
     public func thumbnailURL(for item: WallpaperItem, maxDimension: CGFloat = 640) async throws -> URL {
+        let sourceURL = URL(fileURLWithPath: item.filePath)
+        guard maxDimension.isFinite,
+              maxDimension > 0,
+              maxDimension < CGFloat(Int.max) else {
+            throw MediaPipelineError.thumbnailGenerationFailed(sourceURL)
+        }
+
         let clampedDimension = max(1, Int(maxDimension))
         let destinationURL = paths.thumbnailsDirectory.appendingPathComponent(
             "\(item.id.uuidString)-\(clampedDimension).jpg",
@@ -129,13 +153,17 @@ public actor ThumbnailGenerator {
             return destinationURL
         }
 
-        let sourceURL = URL(fileURLWithPath: item.filePath)
         let cgImage = try await extractCGImage(
             for: item.mediaKind,
             sourceURL: sourceURL,
             maxDimension: clampedDimension
         )
-        try MediaImageIO.writeCGImageAtomically(cgImage, to: destinationURL, type: .jpeg)
+        try MediaImageIO.writeCGImageAtomically(
+            cgImage,
+            to: destinationURL,
+            type: .jpeg,
+            sourceURL: sourceURL
+        )
         return destinationURL
     }
 
@@ -155,7 +183,12 @@ public actor ThumbnailGenerator {
             sourceURL: sourceURL,
             maxDimension: nil
         )
-        try MediaImageIO.writeCGImageAtomically(cgImage, to: destinationURL, type: .png)
+        try MediaImageIO.writeCGImageAtomically(
+            cgImage,
+            to: destinationURL,
+            type: .png,
+            sourceURL: sourceURL
+        )
         return destinationURL
     }
 
@@ -189,6 +222,8 @@ public actor ThumbnailGenerator {
             do {
                 let (cgImage, _) = try await generator.image(at: .zero)
                 return cgImage
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw MediaPipelineError.thumbnailGenerationFailed(sourceURL)
             }

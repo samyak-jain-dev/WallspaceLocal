@@ -68,13 +68,21 @@ public actor LocalLibraryStore {
         }
 
         let fileManager = FileManager.default
+        let resolvedSourceURL = sourceURL.standardizedFileURL.resolvingSymlinksInPath()
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: resolvedSourceURL.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue,
+              let attrs = try? fileManager.attributesOfItem(atPath: resolvedSourceURL.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular else {
+            throw LocalLibraryError.unsupportedMediaType(sourceURL)
+        }
+
         try fileManager.createDirectory(at: paths.mediaDirectory, withIntermediateDirectories: true)
 
         let id = UUID()
         let ext = sourceURL.pathExtension.lowercased()
         let fileName = ext.isEmpty ? id.uuidString : "\(id.uuidString).\(ext)"
         let destinationURL = paths.mediaDirectory.appendingPathComponent(fileName, isDirectory: false)
-        let resolvedSourceURL = sourceURL.resolvingSymlinksInPath()
 
         try fileManager.copyItem(at: resolvedSourceURL, to: destinationURL)
 
@@ -297,12 +305,15 @@ public actor LocalLibraryStore {
             }
         }
 
-        let currentPaths = Set(doc.items.map(\.filePath))
+        var currentPaths = Set(doc.items.map(\.filePath))
         for newItem in newlyDiscoveredItems {
-            guard !currentExcluded.contains(newItem.filePath), !currentPaths.contains(newItem.filePath) else {
+            guard !currentExcluded.contains(newItem.filePath),
+                  !currentPaths.contains(newItem.filePath),
+                  FileManager.default.fileExists(atPath: newItem.filePath) else {
                 continue
             }
             doc.items.append(newItem)
+            currentPaths.insert(newItem.filePath)
             didMutate = true
         }
 
@@ -315,6 +326,7 @@ public actor LocalLibraryStore {
                     category: "LocalLibraryStore",
                     "Failed to persist library after watched folder scan: \(error.localizedDescription)"
                 )
+                return self.document?.items ?? []
             }
         }
 

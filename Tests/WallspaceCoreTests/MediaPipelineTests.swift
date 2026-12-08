@@ -519,7 +519,21 @@ struct MediaPipelineTests {
         try FileManager.default.createDirectory(at: folderB, withIntermediateDirectories: true)
 
         final class WatcherBox: @unchecked Sendable {
-            var watcher: FolderWatcher?
+            private let lock = NSLock()
+            private var storedWatcher: FolderWatcher?
+
+            var watcher: FolderWatcher? {
+                get {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return storedWatcher
+                }
+                set {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    storedWatcher = newValue
+                }
+            }
         }
         let box = WatcherBox()
         let (stream, continuation) = AsyncStream<[URL]>.makeStream()
@@ -569,5 +583,153 @@ struct MediaPipelineTests {
             let canonical = MediaFileSupport.canonicalPath(for: url)
             return canonical.hasPrefix(MediaFileSupport.canonicalPath(for: folderA) + "/")
         })
+    }
+
+    @Test("Non-finite and out-of-range dimensions fail cleanly in MediaMetadataInspector and ThumbnailGenerator")
+    func testNonFiniteAndOutOfBoundsDimensionsFailCleanly() async throws {
+        let (baseURL, paths) = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        #expect(MediaMetadataInspector.validatedDimensions(naturalSize: CGSize(width: CGFloat.nan, height: 100), preferredTransform: .identity) == nil)
+        #expect(MediaMetadataInspector.validatedDimensions(naturalSize: CGSize(width: 100, height: CGFloat.infinity), preferredTransform: .identity) == nil)
+        #expect(MediaMetadataInspector.validatedDimensions(naturalSize: CGSize(width: 0, height: 100), preferredTransform: .identity) == nil)
+        #expect(MediaMetadataInspector.validatedDimensions(naturalSize: CGSize(width: CGFloat(Int.max), height: 100), preferredTransform: .identity) == nil)
+        #expect(MediaMetadataInspector.validatedDimensions(
+            naturalSize: CGSize(width: 320, height: 180),
+            preferredTransform: CGAffineTransform(a: .nan, b: 0, c: 0, d: 1, tx: 0, ty: 0)
+        ) == nil)
+
+        let rotated = MediaMetadataInspector.validatedDimensions(
+            naturalSize: CGSize(width: 320, height: 180),
+            preferredTransform: CGAffineTransform(rotationAngle: .pi / 2)
+        )
+        #expect(rotated?.width == 180)
+        #expect(rotated?.height == 320)
+
+        let imageURL = baseURL.appendingPathComponent("still.png")
+        try MediaTestFixtures.createSamplePNG(at: imageURL, width: 64, height: 64)
+        let meta = try await MediaMetadataInspector().probe(url: imageURL)
+        let item = WallpaperItem(
+            title: "Still",
+            category: "Minimal",
+            mediaKind: .image,
+            sourceKind: .copiedImport,
+            filePath: imageURL.path,
+            metadata: meta
+        )
+        let generator = ThumbnailGenerator(paths: paths)
+
+        for invalidDimension: CGFloat in [.nan, .infinity, -.infinity, 0, -10, CGFloat(Int.max)] {
+            await #expect(throws: MediaPipelineError.thumbnailGenerationFailed(imageURL)) {
+                _ = try await generator.thumbnailURL(for: item, maxDimension: invalidDimension)
+            }
+        }
+    }
+
+    @Test("ThumbnailGenerator and VideoConversionService replace stray directories and broken symlinks at cache destinations")
+    func testCacheDestinationsReplaceStrayDirectoryAndBrokenSymlink() async throws {
+        let (baseURL, paths) = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let fileManager = FileManager.default
+        let imageURL = baseURL.appendingPathComponent("still.png")
+        let videoURL = baseURL.appendingPathComponent("clip.mp4")
+        try MediaTestFixtures.createSamplePNG(at: imageURL, width: 64, height: 64)
+        try await MediaTestFixtures.createSampleMP4(at: videoURL, width: 320, height: 180, frameCount: 6, fps: 30)
+
+        let protectedTargetURL = baseURL.appendingPathComponent("protected.dat")
+        let protectedData = Data("do-not-touch".utf8)
+        try protectedData.write(to: protectedTargetURL)
+
+        let inspector = MediaMetadataInspector()
+        let imageItem = WallpaperItem(
+            title: "Still",
+            category: "Minimal",
+            mediaKind: .image,
+            sourceKind: .copiedImport,
+            filePath: imageURL.path,
+            metadata: try await inspector.probe(url: imageURL)
+        )
+        let videoItem = WallpaperItem(
+            title: "Clip",
+            category: "Abstract",
+            mediaKind: .video,
+            sourceKind: .copiedImport,
+            filePath: videoURL.path,
+            metadata: try await inspector.probe(url: videoURL)
+        )
+
+        let thumbStrayDir = paths.thumbnailsDirectory.appendingPathComponent("\(imageItem.id.uuidString)-128.jpg", isDirectory: true)
+        try fileManager.createDirectory(at: thumbStrayDir, withIntermediateDirectories: true)
+        try Data("stray".utf8).write(to: thumbStrayDir.appendingPathComponent("nested.txt"))
+
+        let staticBrokenLink = paths.staticFramesDirectory.appendingPathComponent("\(imageItem.id.uuidString).png", isDirectory: false)
+        try fileManager.createSymbolicLink(at: staticBrokenLink, withDestinationURL: baseURL.appendingPathComponent("missing.png"))
+
+        let thumbValidLink = paths.thumbnailsDirectory.appendingPathComponent("\(videoItem.id.uuidString)-128.jpg", isDirectory: false)
+        try fileManager.createSymbolicLink(at: thumbValidLink, withDestinationURL: protectedTargetURL)
+
+        let lockVideoStrayDir = paths.preparedLockScreenDirectory.appendingPathComponent("\(videoItem.id.uuidString).mov", isDirectory: true)
+        try fileManager.createDirectory(at: lockVideoStrayDir, withIntermediateDirectories: true)
+        try Data("stray-mov".utf8).write(to: lockVideoStrayDir.appendingPathComponent("junk.bin"))
+
+        let lockImageBrokenLink = paths.preparedLockScreenDirectory.appendingPathComponent("\(imageItem.id.uuidString).png", isDirectory: false)
+        try fileManager.createSymbolicLink(at: lockImageBrokenLink, withDestinationURL: baseURL.appendingPathComponent("missing-lock.png"))
+
+        let thumbGenerator = ThumbnailGenerator(paths: paths)
+        let conversionService = VideoConversionService(paths: paths)
+
+        let thumbURL = try await thumbGenerator.thumbnailURL(for: imageItem, maxDimension: 128)
+        let staticURL = try await thumbGenerator.staticFrameURL(for: imageItem)
+        let videoThumbURL = try await thumbGenerator.thumbnailURL(for: videoItem, maxDimension: 128)
+        let lockMovURL = try await conversionService.prepareLockScreenAsset(for: videoItem)
+        let lockPngURL = try await conversionService.prepareLockScreenAsset(for: imageItem)
+
+        for outputURL in [thumbURL, staticURL, videoThumbURL, lockMovURL, lockPngURL] {
+            let attrs = try fileManager.attributesOfItem(atPath: outputURL.path)
+            #expect((attrs[.type] as? FileAttributeType) == .typeRegular)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            #expect(size > 0)
+        }
+
+        #expect(try Data(contentsOf: protectedTargetURL) == protectedData)
+        #expect(try await inspector.probe(url: lockMovURL).width == 320)
+        #expect(try await inspector.probe(url: lockPngURL).width == 64)
+    }
+
+    @Test("VideoConversionService propagates CancellationError without logging an error")
+    func testVideoConversionCancellationDoesNotLogError() async throws {
+        let (baseURL, paths) = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let videoURL = baseURL.appendingPathComponent("cancel_source.mp4")
+        try await MediaTestFixtures.createSampleMP4(at: videoURL, width: 320, height: 180, frameCount: 6, fps: 30)
+        let meta = try await MediaMetadataInspector().probe(url: videoURL)
+        let item = WallpaperItem(
+            title: "Cancel",
+            category: "Space",
+            mediaKind: .video,
+            sourceKind: .copiedImport,
+            filePath: videoURL.path,
+            metadata: meta
+        )
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let service = VideoConversionService(paths: paths, logger: logger)
+
+        let gate = AsyncStream<Void>.makeStream()
+        let task = Task {
+            for await _ in gate.stream { break }
+            return try await service.prepareLockScreenAsset(for: item)
+        }
+        task.cancel()
+        gate.continuation.finish()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+
+        let logs = await logger.readLogs()
+        #expect(!logs.contains("[ERROR]"))
     }
 }

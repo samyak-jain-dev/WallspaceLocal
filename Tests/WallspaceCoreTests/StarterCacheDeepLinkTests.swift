@@ -321,4 +321,140 @@ struct StarterCacheDeepLinkTests {
             #expect(DeepLinkParser.parse(url) == nil, "Expected nil for malformed URL: \(raw)")
         }
     }
+
+    @Test("StarterWallpaperGenerator replaces stray directory and broken symlink at starter destinations")
+    func testStarterGeneratorReplacesStrayDirectoryAndBrokenSymlink() async throws {
+        let (baseURL, paths) = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let fileManager = FileManager.default
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let persistence = PersistenceStore(paths: paths, logger: logger)
+        let inspector = MediaMetadataInspector()
+        let library = LocalLibraryStore(
+            paths: paths,
+            persistence: persistence,
+            metadataProbe: inspector,
+            logger: logger
+        )
+
+        let specs = [
+            StarterWallpaperSpec(
+                slug: "stray-dir",
+                title: "Stray Dir",
+                category: "Abstract",
+                tags: ["test"],
+                isExclusive: false,
+                isLockscreenExclusive: false,
+                palette: [StarterColorRGB(r: 0.2, g: 0.4, b: 0.8)]
+            ),
+            StarterWallpaperSpec(
+                slug: "broken-link",
+                title: "Broken Link",
+                category: "Minimal",
+                tags: ["test"],
+                isExclusive: false,
+                isLockscreenExclusive: false,
+                palette: [StarterColorRGB(r: 0.7, g: 0.5, b: 0.3)]
+            )
+        ]
+
+        let strayDir = paths.startersDirectory.appendingPathComponent("stray-dir.mp4", isDirectory: true)
+        try fileManager.createDirectory(at: strayDir, withIntermediateDirectories: true)
+        try Data("stray-inside".utf8).write(to: strayDir.appendingPathComponent("dummy.txt"))
+
+        let brokenLink = paths.startersDirectory.appendingPathComponent("broken-link.mp4", isDirectory: false)
+        try fileManager.createSymbolicLink(at: brokenLink, withDestinationURL: baseURL.appendingPathComponent("missing.mp4"))
+
+        let generator = StarterWallpaperGenerator(
+            paths: paths,
+            metadataProbe: inspector,
+            specs: specs,
+            width: 320,
+            height: 180,
+            fps: 10,
+            durationSeconds: 0.3,
+            logger: logger
+        )
+
+        let items = try await generator.ensureStartersExist(registerIn: library)
+        #expect(items.count == 2)
+
+        for item in items {
+            let attrs = try fileManager.attributesOfItem(atPath: item.filePath)
+            #expect((attrs[.type] as? FileAttributeType) == .typeRegular)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            #expect(size > 0)
+
+            let probed = try await inspector.probe(url: URL(fileURLWithPath: item.filePath))
+            #expect(probed.width == 320)
+            #expect(probed.height == 180)
+        }
+
+        let startersContents = try fileManager.contentsOfDirectory(at: paths.startersDirectory, includingPropertiesForKeys: nil)
+        #expect(startersContents.count == 2)
+        #expect(startersContents.allSatisfy { !$0.lastPathComponent.hasPrefix(".") })
+    }
+
+    @Test("CacheManager preserves subdirectory when an escaped child is protected while clearing normal nested files")
+    func testCacheManagerPreservesSubdirectoryWithProtectedEscapedChild() throws {
+        let (baseURL, paths) = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let fileManager = FileManager.default
+        let cacheManager = CacheManager(paths: paths)
+
+        // Normal nested cache files and nested symlink entries clear cleanly without touching external targets.
+        let externalProtected = baseURL.appendingPathComponent("external-secret.dat")
+        let secretData = Data("protected-bytes".utf8)
+        try secretData.write(to: externalProtected)
+
+        let nestedDir = paths.thumbnailsDirectory.appendingPathComponent("nested/deep", isDirectory: true)
+        try fileManager.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try Data("cached".utf8).write(to: nestedDir.appendingPathComponent("thumb.jpg"))
+
+        let subWithSymlink = paths.thumbnailsDirectory.appendingPathComponent("with-symlink", isDirectory: true)
+        try fileManager.createDirectory(at: subWithSymlink, withIntermediateDirectories: true)
+        try Data("sib".utf8).write(to: subWithSymlink.appendingPathComponent("sib.jpg"))
+        try fileManager.createSymbolicLink(
+            at: subWithSymlink.appendingPathComponent("link-out"),
+            withDestinationURL: externalProtected
+        )
+
+        try cacheManager.clearCaches()
+        #expect(try fileManager.contentsOfDirectory(atPath: paths.thumbnailsDirectory.path).isEmpty)
+        #expect(try Data(contentsOf: externalProtected) == secretData)
+
+        // When a child inside a subdirectory resolves outside canonicalRoot, removeContents skips deleting both child and subdirectory.
+        let guardedSub = paths.thumbnailsDirectory.appendingPathComponent("guardedSub", isDirectory: true)
+        let clearableSub = paths.thumbnailsDirectory.appendingPathComponent("clearableSub", isDirectory: true)
+        try fileManager.createDirectory(at: guardedSub, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: clearableSub, withIntermediateDirectories: true)
+
+        let guardedNormalFile = guardedSub.appendingPathComponent("normal.jpg")
+        let guardedEscapedFile = guardedSub.appendingPathComponent("escaped.dat")
+        let clearableFile = clearableSub.appendingPathComponent("temp.jpg")
+        try Data("normal".utf8).write(to: guardedNormalFile)
+        try secretData.write(to: guardedEscapedFile)
+        try Data("temp".utf8).write(to: clearableFile)
+
+        let canonicalRoot = paths.thumbnailsDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let escapedTargetPath = baseURL.appendingPathComponent("outside/escaped.dat").standardizedFileURL.resolvingSymlinksInPath().path
+        let guardedEscapedCanonical = guardedEscapedFile.standardizedFileURL.resolvingSymlinksInPath().path
+
+        let removedAll = try cacheManager.removeContents(
+            inside: paths.thumbnailsDirectory,
+            canonicalRoot: canonicalRoot,
+            canonicalPath: { url in
+                let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+                return resolved == guardedEscapedCanonical ? escapedTargetPath : resolved
+            }
+        )
+
+        #expect(removedAll == false)
+        #expect(!fileManager.fileExists(atPath: clearableSub.path))
+        #expect(!fileManager.fileExists(atPath: guardedNormalFile.path))
+        #expect(fileManager.fileExists(atPath: guardedSub.path))
+        #expect(try Data(contentsOf: guardedEscapedFile) == secretData)
+    }
 }

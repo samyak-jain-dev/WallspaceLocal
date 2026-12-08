@@ -36,7 +36,7 @@ public struct CacheManager: Sendable {
                 continue
             }
 
-            try removeContents(inside: directory, canonicalRoot: canonicalRoot)
+            _ = try removeContents(inside: directory, canonicalRoot: canonicalRoot)
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         }
     }
@@ -116,7 +116,12 @@ public struct CacheManager: Sendable {
         return sum
     }
 
-    private func removeContents(inside directory: URL, canonicalRoot: String) throws {
+    @discardableResult
+    func removeContents(
+        inside directory: URL,
+        canonicalRoot: String,
+        canonicalPath: (URL) -> String = { $0.standardizedFileURL.resolvingSymlinksInPath().path }
+    ) throws -> Bool {
         let fileManager = FileManager.default
         let children = try fileManager.contentsOfDirectory(
             at: directory,
@@ -124,6 +129,7 @@ public struct CacheManager: Sendable {
             options: []
         )
         let rootPrefix = directoryPrefix(for: canonicalRoot)
+        var removedAll = true
 
         for child in children {
             let attrs = try fileManager.attributesOfItem(atPath: child.path)
@@ -135,16 +141,36 @@ public struct CacheManager: Sendable {
                 continue
             }
 
-            let canonicalChild = child.standardizedFileURL.resolvingSymlinksInPath().path
+            let canonicalChild = canonicalPath(child)
             guard canonicalChild.hasPrefix(rootPrefix) else {
+                removedAll = false
                 continue
             }
 
             if fileType == .typeDirectory {
-                try removeContents(inside: child, canonicalRoot: canonicalRoot)
+                let subdirCleared = try removeContents(
+                    inside: child,
+                    canonicalRoot: canonicalRoot,
+                    canonicalPath: canonicalPath
+                )
+                guard subdirCleared else {
+                    removedAll = false
+                    continue
+                }
+                let remaining = try fileManager.contentsOfDirectory(
+                    at: child,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                guard remaining.isEmpty else {
+                    removedAll = false
+                    continue
+                }
             }
             try fileManager.removeItem(at: child)
         }
+
+        return removedAll
     }
 
     private func directoryPrefix(for path: String) -> String {

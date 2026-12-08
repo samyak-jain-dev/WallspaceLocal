@@ -50,7 +50,12 @@ public actor VideoConversionService {
         }
 
         do {
-            try MediaImageIO.writeCGImageAtomically(cgImage, to: destinationURL, type: .png)
+            try MediaImageIO.writeCGImageAtomically(
+                cgImage,
+                to: destinationURL,
+                type: .png,
+                sourceURL: sourceURL
+            )
             return destinationURL
         } catch {
             let wrapped = MediaPipelineError.exportFailed(sourceURL, error.localizedDescription)
@@ -77,6 +82,8 @@ public actor VideoConversionService {
         do {
             try await runVideoExport(sourceURL: sourceURL, resolvedURL: resolvedURL, destinationURL: destinationURL)
             return destinationURL
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             await logger?.log(
                 .error,
@@ -96,6 +103,8 @@ public actor VideoConversionService {
         let tracks: [AVAssetTrack]
         do {
             tracks = try await asset.load(.tracks)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw MediaPipelineError.missingVideoTrack(sourceURL)
         }
@@ -106,6 +115,7 @@ public actor VideoConversionService {
         let candidatePresets = [AVAssetExportPresetHEVCHighestQuality, AVAssetExportPresetHighestQuality]
         var compatiblePresets: [String] = []
         for preset in candidatePresets {
+            try Task.checkCancellation()
             if await AVAssetExportSession.compatibility(ofExportPreset: preset, with: asset, outputFileType: .mov) {
                 compatiblePresets.append(preset)
             }

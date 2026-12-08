@@ -63,6 +63,8 @@ public struct MediaMetadataInspector: MediaMetadataProbing, Sendable {
         let duration: CMTime
         do {
             (tracks, duration) = try await asset.load(.tracks, .duration)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw MediaPipelineError.missingVideoTrack(originalURL)
         }
@@ -84,14 +86,16 @@ public struct MediaMetadataInspector: MediaMetadataProbing, Sendable {
                 .minFrameDuration,
                 .formatDescriptions
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw MediaPipelineError.missingVideoTrack(originalURL)
         }
 
-        let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
-        let width = Int(abs(transformedRect.width).rounded())
-        let height = Int(abs(transformedRect.height).rounded())
-        guard width > 0, height > 0 else {
+        guard let (width, height) = Self.validatedDimensions(
+            naturalSize: naturalSize,
+            preferredTransform: preferredTransform
+        ) else {
             throw MediaPipelineError.missingVideoTrack(originalURL)
         }
 
@@ -164,6 +168,36 @@ public struct MediaMetadataInspector: MediaMetadataProbing, Sendable {
         }
 
         throw MediaPipelineError.unreadableImage(originalURL)
+    }
+
+    static func validatedDimensions(
+        naturalSize: CGSize,
+        preferredTransform: CGAffineTransform
+    ) -> (width: Int, height: Int)? {
+        guard naturalSize.width.isFinite,
+              naturalSize.height.isFinite,
+              preferredTransform.a.isFinite,
+              preferredTransform.b.isFinite,
+              preferredTransform.c.isFinite,
+              preferredTransform.d.isFinite else {
+            return nil
+        }
+
+        let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+        let rawWidth = abs(transformedRect.width).rounded()
+        let rawHeight = abs(transformedRect.height).rounded()
+        guard transformedRect.width.isFinite,
+              transformedRect.height.isFinite,
+              rawWidth.isFinite,
+              rawHeight.isFinite,
+              rawWidth > 0,
+              rawHeight > 0,
+              rawWidth < CGFloat(Int.max),
+              rawHeight < CGFloat(Int.max) else {
+            return nil
+        }
+
+        return (Int(rawWidth), Int(rawHeight))
     }
 
     private func readFileSizeBytes(at url: URL) -> Int64 {

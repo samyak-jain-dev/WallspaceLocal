@@ -219,7 +219,7 @@ public actor StarterWallpaperGenerator {
                 isDirectory: false
             )
 
-            if !existingValidStarter(at: destinationURL) {
+            if !MediaImageIO.cachedFileExists(at: destinationURL) {
                 let tempURL = MediaImageIO.makeTempSiblingURL(for: destinationURL)
                 defer { try? fileManager.removeItem(at: tempURL) }
 
@@ -315,17 +315,6 @@ public actor StarterWallpaperGenerator {
         }
     }
 
-    private nonisolated func existingValidStarter(at url: URL) -> Bool {
-        let fileManager = FileManager.default
-        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-              let type = attrs[.type] as? FileAttributeType,
-              type == .typeRegular else {
-            return false
-        }
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        return size > 0
-    }
-
     private nonisolated func renderLoopingMP4(
         spec: StarterWallpaperSpec,
         specIndex: Int,
@@ -392,8 +381,14 @@ public actor StarterWallpaperGenerator {
         for frameIndex in 0..<totalFrames {
             try Task.checkCancellation()
 
+            if writer.status != .writing {
+                throw StarterGeneratorError.renderingFailed(
+                    writer.error?.localizedDescription ?? "AVAssetWriter stopped accepting media data."
+                )
+            }
+
             while !input.isReadyForMoreMediaData {
-                if writer.status == .failed || writer.status == .cancelled {
+                if writer.status != .writing {
                     throw StarterGeneratorError.renderingFailed(
                         writer.error?.localizedDescription ?? "AVAssetWriter stopped accepting media data."
                     )
@@ -453,7 +448,9 @@ public actor StarterWallpaperGenerator {
         phase: Double,
         angle: Double
     ) throws {
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else {
+            throw StarterGeneratorError.pixelBufferAllocationFailed
+        }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
 
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer),
