@@ -412,7 +412,7 @@ struct ExploreView: View {
                 .font(.headline)
                 .foregroundStyle(WallspaceTheme.textPrimary)
 
-            Text("Preparing your local wallpaper library...")
+            Text("Scanning local catalog and display configuration")
                 .font(.subheadline)
                 .foregroundStyle(WallspaceTheme.textSecondary)
         }

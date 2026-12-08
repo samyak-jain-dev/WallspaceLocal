@@ -191,33 +191,25 @@ struct HomeView: View {
         return VStack(alignment: .leading, spacing: 0) {
             Spacer(minLength: 32)
 
-            HStack(alignment: .bottom, spacing: 20) {
-                VStack(alignment: .leading, spacing: 10) {
-                    heroBadgesRow(
-                        for: hero,
-                        isActiveOnDesktop: isActiveOnDesktop,
-                        isActiveOnLockScreen: isActiveOnLockScreen
-                    )
+            VStack(alignment: .leading, spacing: 10) {
+                heroBadgesRow(
+                    for: hero,
+                    isActiveOnDesktop: isActiveOnDesktop,
+                    isActiveOnLockScreen: isActiveOnLockScreen
+                )
 
-                    Text(hero.title)
-                        .font(.title.bold())
-                        .foregroundStyle(WallspaceTheme.textPrimary)
-                        .lineLimit(2)
+                Text(hero.title)
+                    .font(.title.bold())
+                    .foregroundStyle(WallspaceTheme.textPrimary)
+                    .lineLimit(2)
 
-                    Text(heroMetadataLine(for: hero))
-                        .font(.subheadline)
-                        .foregroundStyle(WallspaceTheme.textSecondary)
-                        .lineLimit(2)
+                Text(heroMetadataLine(for: hero))
+                    .font(.subheadline)
+                    .foregroundStyle(WallspaceTheme.textSecondary)
+                    .lineLimit(2)
 
-                    heroActionBar(for: hero)
-                        .padding(.top, 4)
-                }
-
-                Spacer(minLength: 16)
-
-                if heroItems.count > 1 {
-                    heroCarouselControls
-                }
+                heroBottomControls(for: hero)
+                    .padding(.top, 4)
             }
             .padding(WallspaceTheme.heroPadding)
         }
@@ -412,8 +404,28 @@ struct HomeView: View {
         }
     }
 
-    private var heroCarouselControls: some View {
-        VStack(alignment: .trailing, spacing: 10) {
+    @ViewBuilder
+    private func heroBottomControls(for hero: WallpaperItem) -> some View {
+        if heroItems.count > 1 {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .bottom, spacing: 20) {
+                    heroActionBar(for: hero)
+                    Spacer(minLength: 16)
+                    heroCarouselControls(alignment: .trailing)
+                }
+
+                VStack(alignment: .leading, spacing: 12) {
+                    heroActionBar(for: hero)
+                    heroCarouselControls(alignment: .leading)
+                }
+            }
+        } else {
+            heroActionBar(for: hero)
+        }
+    }
+
+    private func heroCarouselControls(alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 10) {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     ForEach(Array(heroItems.enumerated()), id: \.element.id) { index, _ in
@@ -525,7 +537,7 @@ struct HomeView: View {
                 .font(.headline)
                 .foregroundStyle(WallspaceTheme.textPrimary)
 
-            Text("Preparing your local wallpaper library...")
+            Text("Scanning local catalog and display configuration")
                 .font(.subheadline)
                 .foregroundStyle(WallspaceTheme.textSecondary)
         }
@@ -708,6 +720,7 @@ struct HomeView: View {
         heroRequestToken.currentID = requestedID
         if loadedHeroItemID != requestedID {
             heroThumbnail = nil
+            loadedHeroItemID = nil
         }
 
         guard let url = await viewModel.thumbnailURL(for: hero, maxDimension: 1600),
