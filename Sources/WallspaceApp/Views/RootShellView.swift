@@ -4,8 +4,75 @@ import UniformTypeIdentifiers
 import WallspaceCore
 
 @MainActor
-private enum ImportPanelCoordinator {
-    static var isPresenting = false
+enum ImportPanelCoordinator {
+    private(set) static var isPresenting = false
+
+    @discardableResult
+    static func presentImportFilesPanel(
+        using viewModel: AppViewModel,
+        onBeforeImport: (() -> Void)? = nil
+    ) async -> Bool {
+        guard viewModel.loadingState == .ready, !isPresenting else { return false }
+        isPresenting = true
+        defer { isPresenting = false }
+
+        let panel = NSOpenPanel()
+        panel.title = "Import Wallpapers"
+        panel.message = "Choose local video or image files to copy into WallspaceLocal."
+        panel.prompt = "Import"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.resolvesAliases = true
+
+        let supportedExtensions = MediaFileSupport.supportedVideoExtensions
+            .union(MediaFileSupport.supportedImageExtensions)
+            .sorted()
+        panel.allowedContentTypes = supportedExtensions.compactMap { UTType(filenameExtension: $0) }
+
+        let response = await beginModalPanel(panel)
+        guard response == .OK else { return false }
+        let selectedURLs = panel.urls
+        guard !selectedURLs.isEmpty else { return false }
+
+        onBeforeImport?()
+        await viewModel.importFiles(selectedURLs)
+        return true
+    }
+
+    @discardableResult
+    static func presentAddWatchedFolderPanel(
+        using viewModel: AppViewModel,
+        onBeforeWatch: (() -> Void)? = nil
+    ) async -> Bool {
+        guard viewModel.loadingState == .ready, !isPresenting else { return false }
+        isPresenting = true
+        defer { isPresenting = false }
+
+        let panel = NSOpenPanel()
+        panel.title = "Add Watched Folder"
+        panel.message = "Choose a folder to monitor recursively for supported videos and images."
+        panel.prompt = "Watch Folder"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.resolvesAliases = true
+
+        let response = await beginModalPanel(panel)
+        guard response == .OK, let folderURL = panel.url else { return false }
+
+        onBeforeWatch?()
+        await viewModel.addWatchedFolder(folderURL)
+        return true
+    }
+
+    private static func beginModalPanel(_ panel: NSOpenPanel) async -> NSApplication.ModalResponse {
+        if let window = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow {
+            return await panel.beginSheetModal(for: window)
+        }
+        return await panel.begin()
+    }
 }
 
 struct RootShellView: View {
@@ -107,6 +174,7 @@ struct RootShellView: View {
                     Label("Import", systemImage: "square.and.arrow.down")
                 }
                 .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(viewModel.loadingState != .ready)
                 .fixedSize(horizontal: true, vertical: false)
                 .accessibilityLabel("Import Wallpapers")
                 .help("Import Wallpapers (Command+I)")
@@ -213,47 +281,19 @@ struct RootShellView: View {
     }
 
     private func triggerImport() {
+        guard viewModel.loadingState == .ready else { return }
         if let onImportRequested {
             onImportRequested()
         } else {
             Task {
-                await Self.presentImportFilesPanel(using: viewModel)
+                await ImportPanelCoordinator.presentImportFilesPanel(using: viewModel)
             }
         }
     }
 
     @MainActor
     static func presentImportFilesPanel(using viewModel: AppViewModel) async {
-        guard !ImportPanelCoordinator.isPresenting else { return }
-        ImportPanelCoordinator.isPresenting = true
-        defer { ImportPanelCoordinator.isPresenting = false }
-
-        let panel = NSOpenPanel()
-        panel.title = "Import Wallpapers"
-        panel.message = "Choose local video or image files to copy into WallspaceLocal."
-        panel.prompt = "Import"
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.resolvesAliases = true
-
-        let supportedExtensions = MediaFileSupport.supportedVideoExtensions
-            .union(MediaFileSupport.supportedImageExtensions)
-            .sorted()
-        panel.allowedContentTypes = supportedExtensions.compactMap { UTType(filenameExtension: $0) }
-
-        let response: NSApplication.ModalResponse
-        if let window = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow {
-            response = await panel.beginSheetModal(for: window)
-        } else {
-            response = await panel.begin()
-        }
-
-        guard response == .OK else { return }
-        let selectedURLs = panel.urls
-        guard !selectedURLs.isEmpty else { return }
-
-        await viewModel.importFiles(selectedURLs)
+        await ImportPanelCoordinator.presentImportFilesPanel(using: viewModel)
     }
 }
 

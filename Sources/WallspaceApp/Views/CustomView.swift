@@ -30,45 +30,60 @@ enum CustomStudioSection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-private final class DropURLBatch: @unchecked Sendable {
+struct DropURLBatchResult: Sendable {
+    let urls: [URL]
+    let unreadableCount: Int
+}
+
+final class DropURLBatch: @unchecked Sendable {
     private let lock = NSLock()
     private var slots: [URL?]
+    private var recorded: [Bool]
     private var remaining: Int
-    private var continuation: CheckedContinuation<[URL], Never>?
-    private var completedURLs: [URL]?
+    private var continuation: CheckedContinuation<DropURLBatchResult, Never>?
+    private var completedResult: DropURLBatchResult?
 
     init(count: Int) {
         self.slots = Array(repeating: nil, count: count)
+        self.recorded = Array(repeating: false, count: count)
         self.remaining = count
     }
 
     func record(_ url: URL?, at index: Int) {
         lock.lock()
-        if index >= 0 && index < slots.count {
-            slots[index] = url
+        guard index >= 0 && index < slots.count, !recorded[index] else {
+            lock.unlock()
+            return
         }
+        recorded[index] = true
+        slots[index] = url
         remaining -= 1
         if remaining <= 0 {
             let urls = slots.compactMap { $0 }
+            let unreadableCount = slots.count - urls.count
+            let result = DropURLBatchResult(urls: urls, unreadableCount: unreadableCount)
             if let continuation {
                 self.continuation = nil
                 lock.unlock()
-                continuation.resume(returning: urls)
+                continuation.resume(returning: result)
                 return
             } else {
-                self.completedURLs = urls
+                self.completedResult = result
             }
         }
         lock.unlock()
     }
 
-    func waitForURLs() async -> [URL] {
-        await withCheckedContinuation { continuation in
+    func waitForResult() async -> DropURLBatchResult {
+        if slots.isEmpty {
+            return DropURLBatchResult(urls: [], unreadableCount: 0)
+        }
+        return await withCheckedContinuation { continuation in
             lock.lock()
-            if let completedURLs {
-                self.completedURLs = nil
+            if let completedResult {
+                self.completedResult = nil
                 lock.unlock()
-                continuation.resume(returning: completedURLs)
+                continuation.resume(returning: completedResult)
             } else {
                 self.continuation = continuation
                 lock.unlock()
@@ -83,7 +98,7 @@ struct CustomView: View {
     // Use State<Value> storage directly because Swift 6.4 CLT omits libSwiftUIMacros.dylib.
     private var _selectedSection = State(initialValue: CustomStudioSection.myImports)
     private var _isDropTargeted = State(initialValue: false)
-    private var _isImportingDrop = State(initialValue: false)
+    private var _activeDropImportCount = State(initialValue: 0)
     private var _isRescanningFolders = State(initialValue: false)
 
     private var selectedSection: CustomStudioSection {
@@ -96,9 +111,13 @@ struct CustomView: View {
         nonmutating set { _isDropTargeted.wrappedValue = newValue }
     }
 
+    private var activeDropImportCount: Int {
+        get { _activeDropImportCount.wrappedValue }
+        nonmutating set { _activeDropImportCount.wrappedValue = newValue }
+    }
+
     private var isImportingDrop: Bool {
-        get { _isImportingDrop.wrappedValue }
-        nonmutating set { _isImportingDrop.wrappedValue = newValue }
+        activeDropImportCount > 0
     }
 
     private var isRescanningFolders: Bool {
@@ -191,6 +210,7 @@ struct CustomView: View {
                 Label("Import Files", systemImage: "square.and.arrow.down")
             }
             .buttonStyle(PrimaryActionButtonStyle())
+            .disabled(viewModel.loadingState != .ready)
             .fixedSize(horizontal: true, vertical: false)
 
             Button {
@@ -201,6 +221,7 @@ struct CustomView: View {
                 Label("Add Watched Folder", systemImage: "folder.badge.plus")
             }
             .buttonStyle(SecondaryActionButtonStyle())
+            .disabled(viewModel.loadingState != .ready)
             .fixedSize(horizontal: true, vertical: false)
         }
     }
@@ -371,6 +392,7 @@ struct CustomView: View {
                 Label("Import Files", systemImage: "square.and.arrow.down")
             }
             .buttonStyle(PrimaryActionButtonStyle())
+            .disabled(viewModel.loadingState != .ready)
             .fixedSize(horizontal: true, vertical: false)
         }
     }
@@ -440,7 +462,9 @@ struct CustomView: View {
     }
 
     private var watchedFoldersSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let statsByFolder = precomputeWatchedFolderStats()
+
+        return VStack(alignment: .leading, spacing: 16) {
             watchedFoldersActionStrip
             watchedFoldersCallout
 
@@ -460,7 +484,7 @@ struct CustomView: View {
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(viewModel.watchedFolders, id: \.self) { path in
-                        watchedFolderRow(path: path)
+                        watchedFolderRow(path: path, stats: statsByFolder[path, default: (0, 0)])
                     }
                 }
             }
@@ -501,6 +525,7 @@ struct CustomView: View {
                 Label("Add Folder", systemImage: "folder.badge.plus")
             }
             .buttonStyle(PrimaryActionButtonStyle())
+            .disabled(viewModel.loadingState != .ready)
             .fixedSize(horizontal: true, vertical: false)
 
             Button {
@@ -544,9 +569,8 @@ struct CustomView: View {
         }
     }
 
-    private func watchedFolderRow(path: String) -> some View {
+    private func watchedFolderRow(path: String, stats: (available: Int, offline: Int)) -> some View {
         let folderName = displayFolderName(for: path)
-        let stats = folderStats(for: path)
 
         return ViewThatFits(in: .horizontal) {
             HStack(alignment: .center, spacing: 14) {
@@ -594,6 +618,7 @@ struct CustomView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(stats.offline > 0 ? WallspaceTheme.warningText : WallspaceTheme.textMuted)
                         .lineLimit(1)
+                        .layoutPriority(1)
                 }
 
                 Text(path)
@@ -737,57 +762,16 @@ struct CustomView: View {
 
     @MainActor
     private func presentImportFilesPanel() async {
-        let panel = NSOpenPanel()
-        panel.title = "Import Wallpapers"
-        panel.message = "Choose local video or image files to copy into WallspaceLocal."
-        panel.prompt = "Import"
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.resolvesAliases = true
-
-        let supportedExtensions = MediaFileSupport.supportedVideoExtensions
-            .union(MediaFileSupport.supportedImageExtensions)
-            .sorted()
-        panel.allowedContentTypes = supportedExtensions.compactMap { UTType(filenameExtension: $0) }
-
-        let response: NSApplication.ModalResponse
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            response = await panel.beginSheetModal(for: window)
-        } else {
-            response = await panel.begin()
+        await ImportPanelCoordinator.presentImportFilesPanel(using: viewModel) {
+            selectedSection = .myImports
         }
-
-        guard response == .OK else { return }
-        let selectedURLs = panel.urls
-        guard !selectedURLs.isEmpty else { return }
-
-        selectedSection = .myImports
-        await viewModel.importFiles(selectedURLs)
     }
 
     @MainActor
     private func presentAddWatchedFolderPanel() async {
-        let panel = NSOpenPanel()
-        panel.title = "Add Watched Folder"
-        panel.message = "Choose a folder to monitor recursively for supported videos and images."
-        panel.prompt = "Watch Folder"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.resolvesAliases = true
-
-        let response: NSApplication.ModalResponse
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            response = await panel.beginSheetModal(for: window)
-        } else {
-            response = await panel.begin()
+        await ImportPanelCoordinator.presentAddWatchedFolderPanel(using: viewModel) {
+            selectedSection = .watchedFolders
         }
-
-        guard response == .OK, let folderURL = panel.url else { return }
-        selectedSection = .watchedFolders
-        await viewModel.addWatchedFolder(folderURL)
     }
 
     @MainActor
@@ -799,6 +783,9 @@ struct CustomView: View {
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        guard viewModel.loadingState == .ready else {
+            return false
+        }
         let fileProviders = providers.filter {
             $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
         }
@@ -806,7 +793,7 @@ struct CustomView: View {
             return false
         }
 
-        isImportingDrop = true
+        activeDropImportCount += 1
         let batch = DropURLBatch(count: fileProviders.count)
         for (index, provider) in fileProviders.enumerated() {
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
@@ -816,10 +803,18 @@ struct CustomView: View {
         }
 
         Task { @MainActor in
-            defer { isImportingDrop = false }
-            let urls = await batch.waitForURLs()
-            guard !urls.isEmpty else { return }
-            await viewModel.importFiles(urls)
+            defer { activeDropImportCount = max(0, activeDropImportCount - 1) }
+            let result = await batch.waitForResult()
+            if result.urls.isEmpty {
+                if result.unreadableCount > 0 {
+                    let message = result.unreadableCount == 1
+                        ? "Could not read dropped file URL."
+                        : "Could not read \(result.unreadableCount) dropped file URLs."
+                    viewModel.presentToast(kind: .error, message: message)
+                }
+                return
+            }
+            await viewModel.importFiles(result.urls, unreadableDropCount: result.unreadableCount)
         }
         return true
     }
@@ -874,25 +869,34 @@ struct CustomView: View {
         return component.isEmpty ? path : component
     }
 
-    private func folderStats(for folderPath: String) -> (available: Int, offline: Int) {
-        let canonicalFolder = MediaFileSupport.canonicalPath(for: URL(fileURLWithPath: folderPath, isDirectory: true))
-        let folderPrefix = canonicalFolder == "/"
-            ? "/"
-            : (canonicalFolder.hasSuffix("/") ? canonicalFolder : canonicalFolder + "/")
+    private func standardizedPath(for path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
+    }
 
-        var availableCount = 0
-        var offlineCount = 0
+    private func precomputeWatchedFolderStats() -> [String: (available: Int, offline: Int)] {
+        let folderPrefixes: [(path: String, prefix: String)] = viewModel.watchedFolders.map { path in
+            let standardized = standardizedPath(for: path)
+            let prefix = standardized == "/"
+                ? "/"
+                : (standardized.hasSuffix("/") ? standardized : standardized + "/")
+            return (path: path, prefix: prefix)
+        }
+        guard !folderPrefixes.isEmpty else { return [:] }
+
+        var counts: [String: (available: Int, offline: Int)] = [:]
         for item in viewModel.items where item.sourceKind == .watchedFolder {
-            let canonicalItemPath = MediaFileSupport.canonicalPath(for: URL(fileURLWithPath: item.filePath))
-            if canonicalItemPath.hasPrefix(folderPrefix) {
+            let itemPath = standardizedPath(for: item.filePath)
+            for entry in folderPrefixes where itemPath.hasPrefix(entry.prefix) {
+                var stats = counts[entry.path, default: (0, 0)]
                 if item.availability == .available {
-                    availableCount += 1
+                    stats.available += 1
                 } else {
-                    offlineCount += 1
+                    stats.offline += 1
                 }
+                counts[entry.path] = stats
             }
         }
-        return (availableCount, offlineCount)
+        return counts
     }
 
     private func folderCountSummary(available: Int, offline: Int) -> String {

@@ -7,29 +7,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var viewModel: AppViewModel?
     var openMainWindowHandler: (@MainActor () -> Void)?
 
-    private var pendingOpenURLs: [URL] = []
-    private var activeDeepLinkTasks: [Task<Void, Never>] = []
+    private var queuedDeepLinkURLs: [URL] = []
+    private var deepLinkRunnerTask: Task<Void, Never>?
+    private var deepLinkRunnerID: UUID?
     private var notificationObservers: [NSObjectProtocol] = []
     private var hasFinishedLaunching = false
 
     var pendingOpenURLCount: Int {
-        pendingOpenURLs.count
+        queuedDeepLinkURLs.count
+    }
+
+    var hasActiveDeepLinkTask: Bool {
+        deepLinkRunnerTask != nil
     }
 
     func attach(viewModel: AppViewModel) {
         if self.viewModel !== viewModel {
             self.viewModel = viewModel
         }
-        flushPendingOpenURLs()
+        startDeepLinkRunnerIfNeeded()
     }
 
     func waitForPendingDeepLinks() async {
-        while !activeDeepLinkTasks.isEmpty {
-            let tasks = activeDeepLinkTasks
-            activeDeepLinkTasks.removeAll()
-            for task in tasks {
-                await task.value
+        while true {
+            if let runnerTask = deepLinkRunnerTask {
+                await runnerTask.value
+                continue
             }
+            if viewModel != nil && !queuedDeepLinkURLs.isEmpty {
+                startDeepLinkRunnerIfNeeded()
+                continue
+            }
+            break
         }
     }
 
@@ -52,13 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         guard !urls.isEmpty else { return }
 
-        if viewModel != nil {
-            for url in urls {
-                enqueueDeepLinkTask(for: url)
-            }
-        } else {
-            pendingOpenURLs.append(contentsOf: urls)
-        }
+        queuedDeepLinkURLs.append(contentsOf: urls)
+        startDeepLinkRunnerIfNeeded()
 
         if hasFinishedLaunching {
             revealOrReopenMainWindow(in: application)
@@ -86,31 +90,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         removeObservers()
-        for task in activeDeepLinkTasks {
-            task.cancel()
-        }
-        activeDeepLinkTasks.removeAll()
+        deepLinkRunnerTask?.cancel()
+        deepLinkRunnerTask = nil
+        deepLinkRunnerID = nil
+        queuedDeepLinkURLs.removeAll()
         viewModel?.shutdown()
     }
 
-    private func flushPendingOpenURLs() {
-        guard viewModel != nil, !pendingOpenURLs.isEmpty else { return }
-        let queued = pendingOpenURLs
-        pendingOpenURLs.removeAll()
-        for url in queued {
-            enqueueDeepLinkTask(for: url)
-        }
-    }
-
-    private func enqueueDeepLinkTask(for url: URL) {
-        guard let viewModel else {
-            pendingOpenURLs.append(url)
+    private func startDeepLinkRunnerIfNeeded() {
+        guard viewModel != nil,
+              deepLinkRunnerTask == nil,
+              !queuedDeepLinkURLs.isEmpty else {
             return
         }
-        let task = Task { @MainActor in
-            await viewModel.handleDeepLink(url)
+
+        let runnerID = UUID()
+        deepLinkRunnerID = runnerID
+        deepLinkRunnerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.deepLinkRunnerID == runnerID {
+                    self.deepLinkRunnerTask = nil
+                    self.deepLinkRunnerID = nil
+                }
+            }
+            while !Task.isCancelled,
+                  let viewModel = self.viewModel,
+                  !self.queuedDeepLinkURLs.isEmpty {
+                let nextURL = self.queuedDeepLinkURLs.removeFirst()
+                await viewModel.handleDeepLink(nextURL)
+            }
         }
-        activeDeepLinkTasks.append(task)
     }
 
     private func registerObservers() {

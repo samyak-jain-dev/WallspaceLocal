@@ -46,6 +46,11 @@ final class AppViewModel {
     @ObservationIgnored private var needsFollowUpWatcherScan = false
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored private var folderScanTask: Task<Void, Never>?
+    @ObservationIgnored private var folderScanTaskID: UUID?
+
+    var pendingDeepLinkCount: Int {
+        pendingDeepLinks.count
+    }
 
     var selectedTab: WallspaceTab = .home
     var loadingState: AppLoadingState = .idle
@@ -398,6 +403,7 @@ final class AppViewModel {
         } catch is CancellationError {
             return
         } catch {
+            refreshDisplays()
             await logger.log(.error, category: "AppViewModel", "Apply failed for \(item.id.uuidString): \(error.localizedDescription)")
             showToast(kind: .error, message: "Could not apply \"\(item.title)\": \(error.localizedDescription)")
         }
@@ -442,8 +448,20 @@ final class AppViewModel {
         }
     }
 
-    func importFiles(_ urls: [URL]) async {
-        guard !urls.isEmpty else { return }
+    func presentToast(kind: AppToast.Kind, message: String) {
+        showToast(kind: kind, message: message)
+    }
+
+    func importFiles(_ urls: [URL], unreadableDropCount: Int = 0) async {
+        if urls.isEmpty {
+            if unreadableDropCount > 0 {
+                let message = unreadableDropCount == 1
+                    ? "Could not read dropped file URL."
+                    : "Could not read \(unreadableDropCount) dropped file URLs."
+                showToast(kind: .error, message: message)
+            }
+            return
+        }
 
         var importedCount = 0
         var failedNames: [String] = []
@@ -467,21 +485,35 @@ final class AppViewModel {
 
         items = await libraryStore.allItems()
 
-        if importedCount > 0 && failedNames.isEmpty {
+        if importedCount > 0 && failedNames.isEmpty && unreadableDropCount == 0 {
             let label = importedCount == 1 ? "1 wallpaper" : "\(importedCount) wallpapers"
             showToast(kind: .success, message: "Imported \(label).")
         } else if importedCount > 0 {
-            let previewNames = summarizeFileNames(failedNames)
+            var skippedParts: [String] = []
+            if !failedNames.isEmpty {
+                let previewNames = summarizeFileNames(failedNames)
+                skippedParts.append("\(failedNames.count) invalid item(s): \(previewNames)")
+            }
+            if unreadableDropCount > 0 {
+                skippedParts.append("\(unreadableDropCount) unreadable dropped item(s)")
+            }
             showToast(
                 kind: .warning,
-                message: "Imported \(importedCount) wallpaper(s); skipped \(failedNames.count) invalid item(s): \(previewNames)."
+                message: "Imported \(importedCount) wallpaper(s); skipped \(skippedParts.joined(separator: " and "))."
             )
         } else {
             let previewNames = summarizeFileNames(failedNames)
-            showToast(
-                kind: .error,
-                message: "Could not import \(failedNames.count) item(s): \(previewNames)."
-            )
+            if unreadableDropCount > 0 {
+                showToast(
+                    kind: .error,
+                    message: "Could not import \(failedNames.count) item(s) (\(previewNames)); skipped \(unreadableDropCount) unreadable dropped item(s)."
+                )
+            } else {
+                showToast(
+                    kind: .error,
+                    message: "Could not import \(failedNames.count) item(s): \(previewNames)."
+                )
+            }
         }
     }
 
@@ -545,6 +577,8 @@ final class AppViewModel {
     }
 
     func rescanWatchedFolders() async {
+        guard !Task.isCancelled else { return }
+
         if isScanningWatchedFolders {
             needsFollowUpWatcherScan = true
             return
@@ -557,9 +591,13 @@ final class AppViewModel {
             needsFollowUpWatcherScan = false
             let roots = watchedFolders.map { URL(fileURLWithPath: $0, isDirectory: true) }
             _ = await libraryStore.scanWatchedFolders(roots)
-        } while needsFollowUpWatcherScan
+            guard !Task.isCancelled else { break }
+        } while !Task.isCancelled && needsFollowUpWatcherScan
 
-        items = await libraryStore.allItems()
+        guard !Task.isCancelled else { return }
+        let refreshedItems = await libraryStore.allItems()
+        guard !Task.isCancelled else { return }
+        items = refreshedItems
     }
 
     func updateMetadata(
@@ -656,7 +694,7 @@ final class AppViewModel {
             if wasActiveLockScreen {
                 try? await lockScreenBridge.clearLockScreenOverride()
             }
-            if wasActiveDesktop {
+            if wasActiveDesktop || wasActiveLockScreen {
                 await engine.reapplyAll()
             }
 
@@ -770,11 +808,16 @@ final class AppViewModel {
     func shutdown() {
         folderScanTask?.cancel()
         folderScanTask = nil
+        folderScanTaskID = nil
         toastDismissTask?.cancel()
         toastDismissTask = nil
         folderWatcher?.stop()
         folderWatcher = nil
         engine.stopAll()
+        isBootstrapped = false
+        loadingState = .idle
+        needsFollowUpWatcherScan = false
+        pendingDeepLinks.removeAll()
     }
 
     private func syncFromStores() async {
@@ -800,9 +843,20 @@ final class AppViewModel {
         if folderWatcher == nil {
             folderWatcher = FolderWatcher { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.folderScanTask?.cancel()
+                    guard let self, self.folderWatcher != nil else { return }
+                    if self.folderScanTask != nil || self.isScanningWatchedFolders {
+                        self.needsFollowUpWatcherScan = true
+                        return
+                    }
+                    let scanID = UUID()
+                    self.folderScanTaskID = scanID
                     self.folderScanTask = Task { @MainActor [weak self] in
+                        defer {
+                            if self?.folderScanTaskID == scanID {
+                                self?.folderScanTask = nil
+                                self?.folderScanTaskID = nil
+                            }
+                        }
                         await self?.rescanWatchedFolders()
                     }
                 }

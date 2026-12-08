@@ -3,9 +3,15 @@ import ImageIO
 import SwiftUI
 import WallspaceCore
 
+private struct CardThumbnailTaskKey: Equatable {
+    let id: UUID
+    let availability: WallpaperAvailability
+    let filePath: String
+}
+
 @MainActor
 private final class CardRequestToken {
-    var currentID: UUID?
+    var currentKey: CardThumbnailTaskKey?
 }
 
 struct WallpaperCardView: View {
@@ -16,7 +22,7 @@ struct WallpaperCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     // Use State<Value> storage directly because Swift 6.4 CLT omits libSwiftUIMacros.dylib.
     private var _thumbnailImage = State<NSImage?>(initialValue: nil)
-    private var _loadedItemID = State<UUID?>(initialValue: nil)
+    private var _loadedThumbnailKey = State<CardThumbnailTaskKey?>(initialValue: nil)
     private var _isHovered = State(initialValue: false)
     private var _requestToken = State(initialValue: CardRequestToken())
 
@@ -25,9 +31,9 @@ struct WallpaperCardView: View {
         nonmutating set { _thumbnailImage.wrappedValue = newValue }
     }
 
-    private var loadedItemID: UUID? {
-        get { _loadedItemID.wrappedValue }
-        nonmutating set { _loadedItemID.wrappedValue = newValue }
+    private var loadedThumbnailKey: CardThumbnailTaskKey? {
+        get { _loadedThumbnailKey.wrappedValue }
+        nonmutating set { _loadedThumbnailKey.wrappedValue = newValue }
     }
 
     private var isHovered: Bool {
@@ -56,6 +62,16 @@ struct WallpaperCardView: View {
             && !reduceMotion
             && item.mediaKind == .video
             && item.availability == .available
+            && viewModel.fullscreenItemID == nil
+            && !viewModel.isSearchOverlayPresented
+    }
+
+    private var thumbnailTaskKey: CardThumbnailTaskKey {
+        CardThumbnailTaskKey(
+            id: item.id,
+            availability: item.availability,
+            filePath: item.filePath
+        )
     }
 
     var body: some View {
@@ -72,21 +88,26 @@ struct WallpaperCardView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .task(id: item.id) {
-            let requestedID = item.id
-            requestToken.currentID = requestedID
-            if loadedItemID != requestedID {
+        .task(id: thumbnailTaskKey) {
+            let requestedKey = thumbnailTaskKey
+            requestToken.currentKey = requestedKey
+            if loadedThumbnailKey != requestedKey {
                 thumbnailImage = nil
+                loadedThumbnailKey = nil
             }
-            guard item.availability == .available else {
-                if !Task.isCancelled && requestToken.currentID == requestedID && item.id == requestedID {
+            guard requestedKey.availability == .available else {
+                if !Task.isCancelled,
+                   requestToken.currentKey == requestedKey,
+                   thumbnailTaskKey == requestedKey {
                     thumbnailImage = nil
-                    loadedItemID = requestedID
+                    loadedThumbnailKey = requestedKey
                 }
                 return
             }
             guard let url = await viewModel.thumbnailURL(for: item, maxDimension: 640),
-                  !Task.isCancelled else {
+                  !Task.isCancelled,
+                  requestToken.currentKey == requestedKey,
+                  thumbnailTaskKey == requestedKey else {
                 return
             }
             let decodedCGImage: CGImage? = await Task.detached(priority: .utility) {
@@ -100,14 +121,14 @@ struct WallpaperCardView: View {
                 return CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary)
             }.value
             guard !Task.isCancelled,
-                  requestToken.currentID == requestedID,
-                  item.id == requestedID else {
+                  requestToken.currentKey == requestedKey,
+                  thumbnailTaskKey == requestedKey else {
                 return
             }
             thumbnailImage = decodedCGImage.map {
                 NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
             }
-            loadedItemID = requestedID
+            loadedThumbnailKey = requestedKey
         }
     }
 
@@ -119,7 +140,7 @@ struct WallpaperCardView: View {
                 ZStack {
                     WallspaceTheme.canvas
 
-                    if let thumbnailImage, loadedItemID == item.id {
+                    if let thumbnailImage, loadedThumbnailKey == thumbnailTaskKey {
                         Image(nsImage: thumbnailImage)
                             .resizable()
                             .scaledToFill()
@@ -291,7 +312,7 @@ struct WallpaperCardView: View {
 
     private var cardBorderColor: Color {
         if isActiveAnywhere {
-            return WallspaceTheme.accent
+            return WallspaceTheme.accentReadable
         }
         return isHovered ? WallspaceTheme.controlBorder : WallspaceTheme.subtleBorder
     }

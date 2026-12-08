@@ -771,7 +771,7 @@ struct AppViewModelTests {
         vm.closeFullscreen()
     }
 
-    @Test("AppDelegate queues pre-attachment deep links and forwards warm deep links once attached")
+    @Test("AppDelegate queues pre-attachment deep links and executes warm deep links serially in FIFO order")
     func testAppDelegateForwardsPreAttachmentAndWarmDeepLinks() async throws {
         let harness = try makeHarness()
         defer {
@@ -786,25 +786,168 @@ struct AppViewModelTests {
         let seededA = try await harness.libraryStore.importCopy(from: firstPNG, category: "Abstract")
         let seededB = try await harness.libraryStore.importCopy(from: secondPNG, category: "Minimal")
 
-        let openURL = try #require(URL(string: "wallspace-local://wallpaper/\(seededA.id.uuidString)"))
-        let applyURL = try #require(URL(string: "wallspace-local://apply/\(seededB.id.uuidString)"))
+        let openAURL = try #require(URL(string: "wallspace-local://wallpaper/\(seededA.id.uuidString)"))
+        let openBURL = try #require(URL(string: "wallspace-local://wallpaper/\(seededB.id.uuidString)"))
+        let applyAURL = try #require(URL(string: "wallspace-local://apply/\(seededA.id.uuidString)"))
+        let applyBURL = try #require(URL(string: "wallspace-local://apply/\(seededB.id.uuidString)"))
 
         let delegate = AppDelegate()
-        delegate.application(NSApplication.shared, open: [openURL])
+        delegate.application(NSApplication.shared, open: [openAURL])
         #expect(delegate.pendingOpenURLCount == 1)
+        #expect(!delegate.hasActiveDeepLinkTask)
         #expect(harness.viewModel.fullscreenItemID == nil)
 
         delegate.attach(viewModel: harness.viewModel)
         await delegate.waitForPendingDeepLinks()
         #expect(delegate.pendingOpenURLCount == 0)
+        #expect(!delegate.hasActiveDeepLinkTask)
 
         await harness.viewModel.bootstrap()
         #expect(harness.viewModel.fullscreenItemID == seededA.id)
 
-        delegate.application(NSApplication.shared, open: [applyURL])
-        await delegate.waitForPendingDeepLinks()
-        #expect(harness.viewModel.activeAssignments.values.contains(seededB.id))
+        delegate.application(NSApplication.shared, open: [applyAURL])
+        delegate.application(NSApplication.shared, open: [applyBURL, openBURL])
+        #expect(delegate.hasActiveDeepLinkTask)
+        #expect(delegate.pendingOpenURLCount == 3)
 
+        await delegate.waitForPendingDeepLinks()
+        #expect(!delegate.hasActiveDeepLinkTask)
+        #expect(delegate.pendingOpenURLCount == 0)
+        #expect(harness.viewModel.activeAssignments["1"] == seededB.id)
+        #expect(harness.viewModel.activeAssignments["2"] == seededB.id)
+        #expect(Array(harness.viewModel.recentsIDs.prefix(2)) == [seededB.id, seededA.id])
+        #expect(harness.viewModel.fullscreenItemID == seededB.id)
+
+        delegate.application(NSApplication.shared, open: [applyAURL, applyBURL])
         delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        #expect(!delegate.hasActiveDeepLinkTask)
+        #expect(delegate.pendingOpenURLCount == 0)
+        #expect(!harness.viewModel.isBootstrapped)
+        #expect(harness.viewModel.loadingState == .idle)
+    }
+
+    @Test("Deleting an active Lock-Screen-only wallpaper triggers desktop static-image resync")
+    func testDeletingActiveLockScreenWallpaperResyncsDesktopStaticImage() async throws {
+        let harness = try makeHarness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let desktopPNG = harness.baseURL.appendingPathComponent("LockResync/desktop_anchor.png", isDirectory: false)
+        let lockPNG = harness.baseURL.appendingPathComponent("LockResync/lock_only.png", isDirectory: false)
+        try AppTestFixtures.createSamplePNG(at: desktopPNG)
+        try AppTestFixtures.createSamplePNG(at: lockPNG)
+        let desktopItem = try await harness.libraryStore.importCopy(from: desktopPNG, category: "Minimal")
+        let lockItem = try await harness.libraryStore.importCopy(from: lockPNG, category: "Minimal")
+
+        await harness.viewModel.bootstrap()
+        await harness.viewModel.apply(desktopItem, target: .allDisplays)
+        let expectedDesktopCalls = harness.imageApplier.calls()
+        #expect(!expectedDesktopCalls.isEmpty)
+
+        harness.imageApplier.reset()
+        await harness.viewModel.apply(lockItem, target: .lockScreen)
+        #expect(harness.viewModel.activeLockScreenWallpaperID == lockItem.id)
+        #expect(harness.imageApplier.calls().count == 1)
+
+        harness.imageApplier.reset()
+        await harness.viewModel.deleteWallpaper(lockItem)
+        #expect(harness.viewModel.activeLockScreenWallpaperID == nil)
+        #expect(!harness.viewModel.items.contains(where: { $0.id == lockItem.id }))
+        #expect(harness.imageApplier.calls() == expectedDesktopCalls)
+    }
+
+    @Test("AppViewModel.shutdown resets bootstrap state, loading state, and queued deep links")
+    func testShutdownResetsLifecycleStateAndQueuedDeepLinks() async throws {
+        let harness = try makeHarness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let seedPNG = harness.baseURL.appendingPathComponent("ShutdownSeed/aurora.png", isDirectory: false)
+        try AppTestFixtures.createSamplePNG(at: seedPNG)
+        let seeded = try await harness.libraryStore.importCopy(from: seedPNG, category: "Abstract")
+
+        await harness.viewModel.bootstrap()
+        #expect(harness.viewModel.isBootstrapped)
+        #expect(harness.viewModel.loadingState == .ready)
+
+        harness.viewModel.shutdown()
+        #expect(!harness.viewModel.isBootstrapped)
+        #expect(harness.viewModel.loadingState == .idle)
+        #expect(harness.viewModel.pendingDeepLinkCount == 0)
+
+        let queuedApplyURL = try #require(URL(string: "wallspace-local://apply/\(seeded.id.uuidString)"))
+        await harness.viewModel.handleDeepLink(queuedApplyURL)
+        #expect(harness.viewModel.pendingDeepLinkCount == 1)
+
+        harness.viewModel.shutdown()
+        #expect(!harness.viewModel.isBootstrapped)
+        #expect(harness.viewModel.loadingState == .idle)
+        #expect(harness.viewModel.pendingDeepLinkCount == 0)
+
+        await harness.viewModel.bootstrap()
+        #expect(harness.viewModel.isBootstrapped)
+        #expect(harness.viewModel.loadingState == .ready)
+        #expect(harness.viewModel.activeAssignments.isEmpty)
+    }
+
+    @Test("DropURLBatch deduplicates callbacks and unreadable drop URLs surface error or warning toasts")
+    func testDropURLBatchAndUnreadableDropToasts() async throws {
+        let validURL = URL(fileURLWithPath: "/tmp/valid_wallpaper.png")
+        let batch = DropURLBatch(count: 2)
+        batch.record(validURL, at: 0)
+        batch.record(nil, at: 0)
+        batch.record(nil, at: 1)
+
+        let result = await batch.waitForResult()
+        #expect(result.urls == [validURL])
+        #expect(result.unreadableCount == 1)
+
+        let harness = try makeHarness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        await harness.viewModel.importFiles([], unreadableDropCount: 2)
+        #expect(harness.viewModel.activeToast?.kind == .error)
+        #expect(harness.viewModel.activeToast?.message.contains("2 dropped file URLs") == true)
+
+        let pngURL = harness.baseURL.appendingPathComponent("DropBatch/prism.png", isDirectory: false)
+        try AppTestFixtures.createSamplePNG(at: pngURL)
+        await harness.viewModel.importFiles([pngURL], unreadableDropCount: 1)
+        #expect(harness.viewModel.activeToast?.kind == .warning)
+        #expect(harness.viewModel.activeToast?.message.contains("1 unreadable dropped item(s)") == true)
+    }
+
+    @Test("Apply failure refreshes connected displays when target display is no longer present")
+    func testApplyDisplayNotFoundRefreshesDisplays() async throws {
+        let harness = try makeHarness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        #expect(harness.viewModel.displays.count == 2)
+        let item = try #require(harness.viewModel.availableItems.first)
+
+        let remainingDisplay = DisplayDescriptor(
+            displayID: "1",
+            cgDisplayID: 1,
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1040),
+            localizedName: "Studio Display",
+            isMain: true
+        )
+        harness.screenProvider.setDisplays([remainingDisplay])
+
+        await harness.viewModel.apply(item, target: .display("2"))
+        #expect(harness.viewModel.activeToast?.kind == .error)
+        #expect(harness.viewModel.displays == [remainingDisplay])
     }
 }

@@ -66,7 +66,7 @@ final class PreviewContainerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         let rootLayer = CALayer()
-        rootLayer.backgroundColor = NSColor.black.cgColor
+        rootLayer.backgroundColor = NSColor.clear.cgColor
         self.layer = rootLayer
         self.wantsLayer = true
 

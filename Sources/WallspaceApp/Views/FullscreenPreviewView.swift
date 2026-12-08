@@ -234,14 +234,23 @@ struct FullscreenPreviewView: View {
         nonmutating set { _lastSyncedItemSnapshot.wrappedValue = newValue }
     }
 
+    private var effectiveIsAudioMuted: Bool {
+        loadedDraftItemID == item.id ? isAudioMuted : true
+    }
+
+    private var effectiveUserPausedOverride: Bool? {
+        loadedDraftItemID == item.id ? userPausedOverride : nil
+    }
+
     private var isPreviewPaused: Bool {
-        userPausedOverride ?? reduceMotion
+        effectiveUserPausedOverride ?? reduceMotion
     }
 
     private var shouldPlayLiveVideo: Bool {
         item.availability == .available
             && item.mediaKind == .video
             && !isPreviewPaused
+            && !viewModel.isSearchOverlayPresented
     }
 
     private var itemFileURL: URL {
@@ -482,8 +491,8 @@ struct FullscreenPreviewView: View {
                     url: itemFileURL,
                     isPlaying: true,
                     playbackRate: viewModel.playbackSpeed.rate,
-                    isMuted: isAudioMuted,
-                    volume: isAudioMuted ? 0.0 : previewVolume,
+                    isMuted: effectiveIsAudioMuted,
+                    volume: effectiveIsAudioMuted ? 0.0 : previewVolume,
                     videoGravity: .resizeAspect
                 )
                 .id(item.id)
@@ -492,7 +501,7 @@ struct FullscreenPreviewView: View {
 
             if isPreviewPaused {
                 statusBadge(
-                    title: (reduceMotion && userPausedOverride == nil)
+                    title: (reduceMotion && effectiveUserPausedOverride == nil)
                         ? "Paused (Reduced Motion)"
                         : "Preview Paused",
                     systemImage: "pause.fill",
@@ -826,19 +835,19 @@ struct FullscreenPreviewView: View {
             .help(isPreviewPaused ? "Play Preview" : "Pause Preview")
 
             Button {
-                isAudioMuted.toggle()
+                isAudioMuted = !effectiveIsAudioMuted
             } label: {
-                Image(systemName: isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .foregroundStyle(isAudioMuted ? WallspaceTheme.textSecondary : WallspaceTheme.accentReadable)
+                Image(systemName: effectiveIsAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .foregroundStyle(effectiveIsAudioMuted ? WallspaceTheme.textSecondary : WallspaceTheme.accentReadable)
                     .frame(width: 14, height: 14)
             }
             .buttonStyle(SecondaryActionButtonStyle())
             .disabled(item.availability != .available)
             .fixedSize(horizontal: true, vertical: false)
-            .accessibilityLabel(isAudioMuted ? "Unmute Preview Audio" : "Mute Preview Audio")
+            .accessibilityLabel(effectiveIsAudioMuted ? "Unmute Preview Audio" : "Mute Preview Audio")
             .help("Preview audio only. Desktop wallpapers always stay muted.")
 
-            if !isAudioMuted && item.availability == .available {
+            if !effectiveIsAudioMuted && item.availability == .available {
                 Slider(
                     value: Binding(
                         get: { Double(previewVolume) },
@@ -1346,6 +1355,8 @@ struct FullscreenPreviewView: View {
         isAudioMuted = true
         previewVolume = 0.8
         userPausedOverride = nil
+        newCategoryName = ""
+        mediaRetryCount = 0
         isShowingDeleteConfirmation = false
     }
 
@@ -1384,15 +1395,18 @@ struct FullscreenPreviewView: View {
         isSavingMetadata = true
         defer { isSavingMetadata = false }
 
+        let targetItemID = item.id
         let didSave = await viewModel.updateMetadata(
-            for: item.id,
+            for: targetItemID,
             title: trimmedDraftTitle,
             category: trimmedDraftCategory,
             tags: normalizedDraftTags,
             isExclusive: draftIsExclusive,
             isLockscreenExclusive: draftIsLockscreenExclusive
         )
-        if didSave, let latestItem = viewModel.items.first(where: { $0.id == item.id }) {
+        if didSave,
+           loadedDraftItemID == targetItemID,
+           let latestItem = viewModel.items.first(where: { $0.id == targetItemID }) {
             syncDraftFromItem(latestItem)
         }
     }
@@ -1405,8 +1419,9 @@ struct FullscreenPreviewView: View {
         isAddingCategory = true
         defer { isAddingCategory = false }
 
+        let targetItemID = item.id
         let added = await viewModel.addCustomCategory(candidate)
-        if added {
+        if added, loadedDraftItemID == targetItemID {
             draftCategory = candidate
             newCategoryName = ""
         }

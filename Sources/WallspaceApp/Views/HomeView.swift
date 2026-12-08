@@ -222,7 +222,7 @@ struct HomeView: View {
             RoundedRectangle(cornerRadius: WallspaceTheme.heroRadius, style: .continuous)
                 .strokeBorder(
                     (isActiveOnDesktop || isActiveOnLockScreen)
-                        ? WallspaceTheme.accent
+                        ? WallspaceTheme.accentReadable
                         : WallspaceTheme.subtleBorder,
                     lineWidth: (isActiveOnDesktop || isActiveOnLockScreen) ? 1.5 : 1
                 )

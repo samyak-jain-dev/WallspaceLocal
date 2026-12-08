@@ -21,7 +21,7 @@ struct WallspaceAppMain: App {
                 viewModel: viewModel,
                 onImportRequested: {
                     Task {
-                        await RootShellView.presentImportFilesPanel(using: viewModel)
+                        await ImportPanelCoordinator.presentImportFilesPanel(using: viewModel)
                     }
                 }
             )
@@ -39,13 +39,7 @@ struct WallspaceAppMain: App {
         .defaultSize(width: 1240, height: 820)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Import Wallpapers...") {
-                    viewModel.closeSearchOverlay()
-                    Task {
-                        await RootShellView.presentImportFilesPanel(using: viewModel)
-                    }
-                }
-                .keyboardShortcut("i", modifiers: [.command])
+                ImportCommandButton(viewModel: viewModel)
             }
 
             CommandMenu("Navigate") {
@@ -88,5 +82,20 @@ struct WallspaceAppMain: App {
         viewModel.closeSearchOverlay()
         viewModel.closeFullscreen()
         viewModel.selectedTab = tab
+    }
+}
+
+private struct ImportCommandButton: View {
+    let viewModel: AppViewModel
+
+    var body: some View {
+        Button("Import Wallpapers...") {
+            viewModel.closeSearchOverlay()
+            Task {
+                await ImportPanelCoordinator.presentImportFilesPanel(using: viewModel)
+            }
+        }
+        .keyboardShortcut("i", modifiers: [.command])
+        .disabled(viewModel.loadingState != .ready)
     }
 }
