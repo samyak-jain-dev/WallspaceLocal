@@ -703,4 +703,108 @@ struct AppViewModelTests {
         #expect(hostingView.fittingSize.width > 0)
         #expect(hostingView.fittingSize.height > 0)
     }
+
+    @Test("All PR 3 SwiftUI views render and lay out cleanly in NSHostingView at 900x620 and 1240x820")
+    func testAllViewsRenderCleanlyInsideNSHostingView() async throws {
+        let harness = try makeHarness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        let pngURL = harness.baseURL.appendingPathComponent("RenderSmoke/horizon_glow.png", isDirectory: false)
+        try AppTestFixtures.createSamplePNG(at: pngURL, width: 320, height: 180)
+        await harness.viewModel.importFiles([pngURL])
+
+        let vm = harness.viewModel
+        let videoItem = try #require(vm.availableItems.first { $0.mediaKind == .video })
+        let imageItem = try #require(vm.availableItems.first { $0.mediaKind == .image })
+
+        await vm.apply(videoItem, target: .allDisplays)
+        await vm.apply(imageItem, target: .lockScreen)
+
+        let sizes = [
+            CGSize(width: 900, height: 620),
+            CGSize(width: 1240, height: 820)
+        ]
+
+        func assertLayoutsCleanly<V: View>(_ view: V) {
+            for size in sizes {
+                let hostingView = NSHostingView(
+                    rootView: AnyView(view.frame(width: size.width, height: size.height))
+                )
+                hostingView.frame = NSRect(origin: .zero, size: size)
+                hostingView.layoutSubtreeIfNeeded()
+                #expect(hostingView.fittingSize.width > 0)
+                #expect(hostingView.fittingSize.height > 0)
+                #expect(hostingView.bounds.size == size)
+
+                hostingView.rootView = AnyView(EmptyView())
+                hostingView.layoutSubtreeIfNeeded()
+            }
+        }
+
+        assertLayoutsCleanly(HomeView(viewModel: vm))
+        assertLayoutsCleanly(ExploreView(viewModel: vm))
+        assertLayoutsCleanly(PopularView(viewModel: vm))
+        assertLayoutsCleanly(CustomView(viewModel: vm))
+        assertLayoutsCleanly(FullscreenPreviewView(item: videoItem, viewModel: vm))
+        assertLayoutsCleanly(FullscreenPreviewView(item: imageItem, viewModel: vm))
+
+        vm.searchOverlayQuery = ""
+        assertLayoutsCleanly(SearchOverlayView(viewModel: vm))
+        vm.searchOverlayQuery = "zzznomatch"
+        assertLayoutsCleanly(SearchOverlayView(viewModel: vm))
+        vm.searchOverlayQuery = ""
+
+        for tab in WallspaceTab.allCases {
+            vm.selectedTab = tab
+            assertLayoutsCleanly(RootShellView(viewModel: vm))
+        }
+
+        vm.selectedTab = .home
+        vm.openFullscreen(imageItem)
+        vm.openSearchOverlay()
+        assertLayoutsCleanly(RootShellView(viewModel: vm))
+        vm.closeSearchOverlay()
+        vm.closeFullscreen()
+    }
+
+    @Test("AppDelegate queues pre-attachment deep links and forwards warm deep links once attached")
+    func testAppDelegateForwardsPreAttachmentAndWarmDeepLinks() async throws {
+        let harness = try makeHarness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let firstPNG = harness.baseURL.appendingPathComponent("DelegateLinks/first.png", isDirectory: false)
+        let secondPNG = harness.baseURL.appendingPathComponent("DelegateLinks/second.png", isDirectory: false)
+        try AppTestFixtures.createSamplePNG(at: firstPNG)
+        try AppTestFixtures.createSamplePNG(at: secondPNG)
+        let seededA = try await harness.libraryStore.importCopy(from: firstPNG, category: "Abstract")
+        let seededB = try await harness.libraryStore.importCopy(from: secondPNG, category: "Minimal")
+
+        let openURL = try #require(URL(string: "wallspace-local://wallpaper/\(seededA.id.uuidString)"))
+        let applyURL = try #require(URL(string: "wallspace-local://apply/\(seededB.id.uuidString)"))
+
+        let delegate = AppDelegate()
+        delegate.application(NSApplication.shared, open: [openURL])
+        #expect(delegate.pendingOpenURLCount == 1)
+        #expect(harness.viewModel.fullscreenItemID == nil)
+
+        delegate.attach(viewModel: harness.viewModel)
+        await delegate.waitForPendingDeepLinks()
+        #expect(delegate.pendingOpenURLCount == 0)
+
+        await harness.viewModel.bootstrap()
+        #expect(harness.viewModel.fullscreenItemID == seededA.id)
+
+        delegate.application(NSApplication.shared, open: [applyURL])
+        await delegate.waitForPendingDeepLinks()
+        #expect(harness.viewModel.activeAssignments.values.contains(seededB.id))
+
+        delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    }
 }
