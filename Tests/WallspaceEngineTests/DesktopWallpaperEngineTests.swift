@@ -195,6 +195,11 @@ private final class MockWallpaperSurface: WallpaperSurfaceControlling {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw WallpaperEngineError.sourceFileMissing(url.path)
         }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0,
+              CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else {
+            throw WallpaperEngineError.staticFrameUnavailable(UUID())
+        }
         displayStaticImageCount += 1
         currentContent = .staticImage(url)
         lastFailureHandler = nil
@@ -281,11 +286,24 @@ private final class MockDesktopImageApplier: DesktopImageApplying, @unchecked Se
 
     private let lock = NSLock()
     private var recordedCalls: [Call] = []
+    private var stubbedError: (any Error)?
 
     @MainActor
     func setDesktopImage(url: URL, forDisplayID displayID: String?) throws {
+        let errorToThrow: (any Error)?
         lock.lock()
         recordedCalls.append(Call(url: url, displayID: displayID))
+        errorToThrow = stubbedError
+        lock.unlock()
+
+        if let errorToThrow {
+            throw errorToThrow
+        }
+    }
+
+    func setStubbedError(_ error: (any Error)?) {
+        lock.lock()
+        stubbedError = error
         lock.unlock()
     }
 
@@ -812,5 +830,101 @@ struct DesktopWallpaperEngineTests {
         #expect(harness.monitorObserver.stopCount >= 1)
         #expect(surface1.clearAndCloseCount == 1)
         #expect(harness.engine.activeAssignments.isEmpty)
+    }
+
+    @Test("applyToAllDisplays and apply(_:toDisplay:) rethrow CancellationError during static sync while logging other sync failures")
+    func testApplyOperationsRethrowCancellationErrorDuringStaticSyncWhileLoggingOtherSyncErrors() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true)
+        ]
+        let harness = try makeHarness(displays: displays)
+        defer { harness.cleanup() }
+
+        let video = try await importVideo(named: "cancel_sync_video", into: harness)
+        let image = try await importImage(named: "cancel_sync_image", into: harness)
+
+        harness.desktopApplier.setStubbedError(CancellationError())
+
+        await #expect(throws: CancellationError.self) {
+            try await harness.engine.applyToAllDisplays(video)
+        }
+        await #expect(throws: CancellationError.self) {
+            try await harness.engine.apply(video, toDisplay: "1")
+        }
+
+        // Non-cancellation static sync errors remain best-effort and are logged without failing live playback.
+        harness.desktopApplier.setStubbedError(WallpaperEngineError.displayNotFound("1"))
+        try await harness.engine.applyToAllDisplays(video)
+        let surface1 = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        #expect(surface1.currentContent == .video(URL(fileURLWithPath: video.filePath)))
+
+        try await harness.engine.apply(image, toDisplay: "1")
+        #expect(surface1.currentContent == .staticImage(URL(fileURLWithPath: image.filePath)))
+
+        let logs = await harness.logger.readLogs()
+        #expect(logs.contains("[WARNING]"))
+    }
+
+    @Test("Failing static image render tears down new surface without orphaning and preserves active video generation")
+    func testFailedStaticImageRenderDoesNotOrphanSurfaceOrInvalidateActiveVideoGeneration() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true)
+        ]
+        let harness = try makeHarness(displays: displays)
+        defer { harness.cleanup() }
+
+        let video1 = try await importVideo(named: "valid_video", into: harness)
+        let corruptImageURL = harness.baseURL.appendingPathComponent("corrupt_image.png")
+        try Data("not-a-valid-png".utf8).write(to: corruptImageURL)
+        let corruptImage = WallpaperItem(
+            title: "Corrupt Image",
+            category: "Minimal",
+            mediaKind: .image,
+            sourceKind: .copiedImport,
+            filePath: corruptImageURL.path,
+            metadata: WallpaperMetadata(width: 64, height: 64),
+            availability: .available
+        )
+
+        _ = try await harness.stateStore.setGlobalDesktopWallpaper(video1.id)
+
+        // When no surface exists yet, throwing displayStaticImage must close the newly created surface without storing it.
+        await #expect(throws: WallpaperEngineError.self) {
+            try await harness.engine.apply(corruptImage, toDisplay: "1")
+        }
+        let failedSurface = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        #expect(failedSurface.clearAndCloseCount == 1)
+        #expect(harness.engine.activeAssignments["1"] == nil)
+
+        // Subsequent reconcileDisplays() must create a fresh surface and restore video1 instead of seeing an orphaned .none surface.
+        await harness.engine.reconcileDisplays()
+        let restoredSurface = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        #expect(restoredSurface !== failedSurface)
+        #expect(restoredSurface.currentContent == .video(URL(fileURLWithPath: video1.filePath)))
+        #expect(harness.engine.activeAssignments["1"] == video1.id)
+
+        let expectedFallbackURL = try #require(restoredSurface.lastFallbackImageURL)
+        let videoFailureHandler = try #require(restoredSurface.capturedFailureHandler())
+
+        // When an active video surface fails to render a corrupt static image, its playback and failure token must remain intact.
+        await #expect(throws: WallpaperEngineError.self) {
+            try await harness.engine.applyToAllDisplays(corruptImage)
+        }
+        #expect(restoredSurface.currentContent == .video(URL(fileURLWithPath: video1.filePath)))
+        #expect(harness.engine.activeAssignments["1"] == video1.id)
+
+        let collector = WarningCollector()
+        harness.engine.onWarning = { message in
+            collector.record(message)
+        }
+        videoFailureHandler("failure after rejected static image")
+
+        let gotWarning = try await waitUntil {
+            !collector.warnings().isEmpty
+        }
+        #expect(gotWarning)
+        #expect(restoredSurface.currentContent == .staticImage(expectedFallbackURL))
+        let logs = await harness.logger.readLogs()
+        #expect(logs.contains("[ERROR]"))
     }
 }

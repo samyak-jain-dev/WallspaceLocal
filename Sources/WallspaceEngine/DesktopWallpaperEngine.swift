@@ -179,10 +179,9 @@ public final class DesktopWallpaperEngine {
             teardownDisconnectedSurfaces(connectedIDs: connectedIDs)
 
             for display in displays {
-                let surface = obtainSurface(for: display)
-                try render(
+                try renderItem(
                     item,
-                    on: surface,
+                    on: display,
                     fallbackURL: fallbackURL,
                     expectedEpoch: expectedEpoch
                 )
@@ -192,7 +191,7 @@ public final class DesktopWallpaperEngine {
                !(await lockScreenBridge.shouldSuppressDesktopStaticSync()) {
                 try Task.checkCancellation()
                 guard engineEpoch == expectedEpoch else { return }
-                await syncStaticImageBestEffort(for: item, displayID: nil)
+                try await syncStaticImage(for: item, displayID: nil)
             }
         }
     }
@@ -223,10 +222,9 @@ public final class DesktopWallpaperEngine {
             try Task.checkCancellation()
             guard engineEpoch == expectedEpoch else { return }
 
-            let surface = obtainSurface(for: targetDisplay)
-            try render(
+            try renderItem(
                 item,
-                on: surface,
+                on: targetDisplay,
                 fallbackURL: fallbackURL,
                 expectedEpoch: expectedEpoch
             )
@@ -235,7 +233,7 @@ public final class DesktopWallpaperEngine {
                !(await lockScreenBridge.shouldSuppressDesktopStaticSync()) {
                 try Task.checkCancellation()
                 guard engineEpoch == expectedEpoch else { return }
-                await syncStaticImageBestEffort(for: item, displayID: displayID)
+                try await syncStaticImage(for: item, displayID: displayID)
             }
         }
     }
@@ -435,11 +433,10 @@ public final class DesktopWallpaperEngine {
                     return
                 }
 
-                let surface = obtainSurface(for: display)
                 do {
-                    try render(
+                    try renderItem(
                         candidate.item,
-                        on: surface,
+                        on: display,
                         fallbackURL: fallbackURL,
                         expectedEpoch: expectedEpoch
                     )
@@ -530,6 +527,38 @@ public final class DesktopWallpaperEngine {
         return candidates
     }
 
+    private func renderItem(
+        _ item: WallpaperItem,
+        on display: DisplayDescriptor,
+        fallbackURL: URL?,
+        expectedEpoch: UInt64
+    ) throws {
+        if let existing = surfaces[display.displayID] {
+            existing.updateFrame(display.frame)
+            try render(
+                item,
+                on: existing,
+                fallbackURL: fallbackURL,
+                expectedEpoch: expectedEpoch
+            )
+            return
+        }
+
+        let created = surfaceFactory(display)
+        do {
+            try render(
+                item,
+                on: created,
+                fallbackURL: fallbackURL,
+                expectedEpoch: expectedEpoch
+            )
+            surfaces[display.displayID] = created
+        } catch {
+            created.clearAndClose()
+            throw error
+        }
+    }
+
     private func render(
         _ item: WallpaperItem,
         on surface: any WallpaperSurfaceControlling,
@@ -537,9 +566,6 @@ public final class DesktopWallpaperEngine {
         expectedEpoch: UInt64
     ) throws {
         let displayID = surface.displayID
-        let generation = (displayGeneration[displayID] ?? 0) &+ 1
-        displayGeneration[displayID] = generation
-
         let rate = currentPlaybackSpeed.rate
         let paused = isDisplayEffectivelyPaused(displayID)
 
@@ -547,11 +573,14 @@ public final class DesktopWallpaperEngine {
         case .image:
             let imageURL = URL(fileURLWithPath: item.filePath)
             try surface.displayStaticImage(url: imageURL)
+            displayGeneration[displayID] = (displayGeneration[displayID] ?? 0) &+ 1
             activeAssignments[displayID] = item.id
             surface.setPlaybackRate(rate)
             surface.setPaused(paused)
 
         case .video:
+            let generation = (displayGeneration[displayID] ?? 0) &+ 1
+            displayGeneration[displayID] = generation
             activeAssignments[displayID] = item.id
             let videoURL = URL(fileURLWithPath: item.filePath)
             surface.displayVideo(
@@ -690,11 +719,11 @@ public final class DesktopWallpaperEngine {
         }
     }
 
-    private func syncStaticImageBestEffort(for item: WallpaperItem, displayID: String?) async {
+    private func syncStaticImage(for item: WallpaperItem, displayID: String?) async throws {
         do {
             _ = try await staticApplier.applyDesktopStaticImage(for: item, displayID: displayID)
         } catch is CancellationError {
-            return
+            throw CancellationError()
         } catch {
             await logger?.log(
                 .warning,
@@ -704,14 +733,14 @@ public final class DesktopWallpaperEngine {
         }
     }
 
-    private func obtainSurface(for display: DisplayDescriptor) -> any WallpaperSurfaceControlling {
-        if let existing = surfaces[display.displayID] {
-            existing.updateFrame(display.frame)
-            return existing
+    private func syncStaticImageBestEffort(for item: WallpaperItem, displayID: String?) async {
+        do {
+            try await syncStaticImage(for: item, displayID: displayID)
+        } catch is CancellationError {
+            return
+        } catch {
+            return
         }
-        let created = surfaceFactory(display)
-        surfaces[display.displayID] = created
-        return created
     }
 
     private func teardownDisconnectedSurfaces(connectedIDs: Set<String>) {
