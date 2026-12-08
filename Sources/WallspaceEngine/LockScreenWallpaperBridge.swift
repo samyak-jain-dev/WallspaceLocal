@@ -9,12 +9,18 @@ public protocol LockScreenWallpaperControlling: Sendable {
     func shouldSuppressDesktopStaticSync() async -> Bool
 }
 
+internal protocol LockScreenAssetPreparing: Sendable {
+    func prepareLockScreenAsset(for item: WallpaperItem) async throws -> URL
+}
+
+extension VideoConversionService: LockScreenAssetPreparing {}
+
 public actor LockScreenWallpaperBridge: LockScreenWallpaperControlling {
     public nonisolated var isLiveExtensionAvailable: Bool { false }
 
     private let stateStore: AppStateStore
     private let staticApplier: StaticWallpaperApplier
-    private let videoConverter: VideoConversionService
+    private let videoConverter: any LockScreenAssetPreparing
     private let logger: AppLogger?
     private var isMutatingLockScreen = false
     private var lockWaiters: [CheckedContinuation<Void, Never>] = []
@@ -31,6 +37,18 @@ public actor LockScreenWallpaperBridge: LockScreenWallpaperControlling {
         self.logger = logger
     }
 
+    init(
+        stateStore: AppStateStore,
+        staticApplier: StaticWallpaperApplier,
+        assetPreparer: any LockScreenAssetPreparing,
+        logger: AppLogger? = nil
+    ) {
+        self.stateStore = stateStore
+        self.staticApplier = staticApplier
+        self.videoConverter = assetPreparer
+        self.logger = logger
+    }
+
     public func applyLockScreen(wallpaper: WallpaperItem) async throws -> URL {
         try Task.checkCancellation()
         await acquireOperationLock()
@@ -44,6 +62,7 @@ public actor LockScreenWallpaperBridge: LockScreenWallpaperControlling {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             await logger?.log(
                 .warning,
                 category: "LockScreenWallpaperBridge",
@@ -53,6 +72,7 @@ public actor LockScreenWallpaperBridge: LockScreenWallpaperControlling {
 
         try Task.checkCancellation()
         let appliedURL = try await staticApplier.applyDesktopStaticImage(for: wallpaper, displayID: nil)
+        try Task.checkCancellation()
         _ = try await stateStore.setLockScreenWallpaper(wallpaper.id)
         return appliedURL
     }

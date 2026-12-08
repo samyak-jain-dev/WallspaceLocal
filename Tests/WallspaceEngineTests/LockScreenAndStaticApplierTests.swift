@@ -151,6 +151,62 @@ private enum EngineTestFixtures {
     }
 }
 
+private final class CancellationTrigger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var action: (@Sendable () -> Void)?
+    private var triggered = false
+
+    func bind(_ cancelAction: @escaping @Sendable () -> Void) {
+        let shouldTrigger: Bool
+        lock.lock()
+        action = cancelAction
+        shouldTrigger = triggered
+        lock.unlock()
+        if shouldTrigger {
+            cancelAction()
+        }
+    }
+
+    func cancel() {
+        let target: (@Sendable () -> Void)?
+        lock.lock()
+        triggered = true
+        target = action
+        lock.unlock()
+        target?()
+    }
+}
+
+private final class CancellingStaticFrameProvider: StaticFrameProviding, @unchecked Sendable {
+    private let trigger: CancellationTrigger
+    private let errorToThrow: any Error
+
+    init(trigger: CancellationTrigger, errorToThrow: any Error) {
+        self.trigger = trigger
+        self.errorToThrow = errorToThrow
+    }
+
+    func staticFrameURL(for item: WallpaperItem) async throws -> URL {
+        trigger.cancel()
+        throw errorToThrow
+    }
+}
+
+private final class CancellingLockScreenAssetPreparer: LockScreenAssetPreparing, @unchecked Sendable {
+    private let trigger: CancellationTrigger
+    private let errorToThrow: any Error
+
+    init(trigger: CancellationTrigger, errorToThrow: any Error) {
+        self.trigger = trigger
+        self.errorToThrow = errorToThrow
+    }
+
+    func prepareLockScreenAsset(for item: WallpaperItem) async throws -> URL {
+        trigger.cancel()
+        throw errorToThrow
+    }
+}
+
 private final class MockDesktopImageApplier: DesktopImageApplying, @unchecked Sendable {
     struct Call: Sendable, Equatable {
         let url: URL
@@ -160,19 +216,24 @@ private final class MockDesktopImageApplier: DesktopImageApplying, @unchecked Se
     private let lock = NSLock()
     private var recordedCalls: [Call] = []
     private var stubbedError: (any Error)?
+    private var onCall: (@Sendable () -> Void)?
 
-    init(stubbedError: (any Error)? = nil) {
+    init(stubbedError: (any Error)? = nil, onCall: (@Sendable () -> Void)? = nil) {
         self.stubbedError = stubbedError
+        self.onCall = onCall
     }
 
     @MainActor
     func setDesktopImage(url: URL, forDisplayID displayID: String?) throws {
         let errorToThrow: (any Error)?
+        let callback: (@Sendable () -> Void)?
         lock.lock()
         recordedCalls.append(Call(url: url, displayID: displayID))
         errorToThrow = stubbedError
+        callback = onCall
         lock.unlock()
 
+        callback?()
         if let errorToThrow {
             throw errorToThrow
         }
@@ -371,6 +432,173 @@ struct LockScreenAndStaticApplierTests {
 
         let logs = await logger.readLogs()
         #expect(!logs.contains("[ERROR]"))
+    }
+
+    @Test("StaticWallpaperApplier and LockScreenWallpaperBridge propagate CancellationError when catching wrapped failures under cancellation")
+    func testWrappedFailureUnderCancellationPropagatesCancellationWithoutErrorOrWarningLogs() async throws {
+        let (baseURL, paths) = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+
+        let imageURL = baseURL.appendingPathComponent("cancel_still.png")
+        let videoURL = baseURL.appendingPathComponent("cancel_loop.mp4")
+        try EngineTestFixtures.createSamplePNG(at: imageURL, width: 64, height: 64)
+        try await EngineTestFixtures.createSampleMP4(at: videoURL, width: 320, height: 180, frameCount: 6, fps: 30)
+
+        let inspector = MediaMetadataInspector()
+        let imageItem = WallpaperItem(
+            title: "Cancel Still",
+            category: "Minimal",
+            mediaKind: .image,
+            sourceKind: .copiedImport,
+            filePath: imageURL.path,
+            metadata: try await inspector.probe(url: imageURL)
+        )
+        let videoItem = WallpaperItem(
+            title: "Cancel Loop",
+            category: "Space",
+            mediaKind: .video,
+            sourceKind: .copiedImport,
+            filePath: videoURL.path,
+            metadata: try await inspector.probe(url: videoURL)
+        )
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+
+        // 1. StaticWallpaperApplier.resolveStaticImageURL + applyDesktopStaticImage when thumbnailGenerator throws wrapped failure under cancellation.
+        let frameTrigger = CancellationTrigger()
+        let frameApplier = StaticWallpaperApplier(
+            staticFrameProvider: CancellingStaticFrameProvider(
+                trigger: frameTrigger,
+                errorToThrow: MediaPipelineError.thumbnailGenerationFailed(videoURL)
+            ),
+            imageApplier: MockDesktopImageApplier(),
+            logger: logger
+        )
+
+        let resolveGate = AsyncStream<Void>.makeStream()
+        let resolveTask = Task {
+            for await _ in resolveGate.stream { break }
+            return try await frameApplier.resolveStaticImageURL(for: videoItem)
+        }
+        frameTrigger.bind { resolveTask.cancel() }
+        resolveGate.continuation.finish()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await resolveTask.value
+        }
+
+        let applyVideoTrigger = CancellationTrigger()
+        let applyVideoApplier = StaticWallpaperApplier(
+            staticFrameProvider: CancellingStaticFrameProvider(
+                trigger: applyVideoTrigger,
+                errorToThrow: MediaPipelineError.thumbnailGenerationFailed(videoURL)
+            ),
+            imageApplier: MockDesktopImageApplier(),
+            logger: logger
+        )
+        let applyVideoGate = AsyncStream<Void>.makeStream()
+        let applyVideoTask = Task {
+            for await _ in applyVideoGate.stream { break }
+            return try await applyVideoApplier.applyDesktopStaticImage(for: videoItem)
+        }
+        applyVideoTrigger.bind { applyVideoTask.cancel() }
+        applyVideoGate.continuation.finish()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await applyVideoTask.value
+        }
+
+        // 2. StaticWallpaperApplier.applyDesktopStaticImage when DesktopImageApplying throws non-CancellationError under cancellation.
+        let desktopTrigger = CancellationTrigger()
+        let desktopApplier = MockDesktopImageApplier(
+            stubbedError: WallpaperEngineError.displayNotFound("1"),
+            onCall: { desktopTrigger.cancel() }
+        )
+        let imageApplier = StaticWallpaperApplier(
+            thumbnailGenerator: ThumbnailGenerator(paths: paths),
+            imageApplier: desktopApplier,
+            logger: logger
+        )
+        let imageGate = AsyncStream<Void>.makeStream()
+        let imageTask = Task {
+            for await _ in imageGate.stream { break }
+            return try await imageApplier.applyDesktopStaticImage(for: imageItem, displayID: "1")
+        }
+        desktopTrigger.bind { imageTask.cancel() }
+        imageGate.continuation.finish()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await imageTask.value
+        }
+
+        // 3. LockScreenWallpaperBridge.applyLockScreen when VideoConversionService/preparer throws wrapped failure under cancellation.
+        let persistence = PersistenceStore(paths: paths, logger: logger)
+        let stateStore = AppStateStore(paths: paths, persistence: persistence)
+        let bridgeMockApplier = MockDesktopImageApplier()
+        let bridgeStaticApplier = StaticWallpaperApplier(
+            thumbnailGenerator: ThumbnailGenerator(paths: paths),
+            imageApplier: bridgeMockApplier,
+            logger: logger
+        )
+        let prepTrigger = CancellationTrigger()
+        let bridgeWithCancellingPrep = LockScreenWallpaperBridge(
+            stateStore: stateStore,
+            staticApplier: bridgeStaticApplier,
+            assetPreparer: CancellingLockScreenAssetPreparer(
+                trigger: prepTrigger,
+                errorToThrow: MediaPipelineError.exportFailed(videoURL, "AVError operationCancelled")
+            ),
+            logger: logger
+        )
+
+        let prepGate = AsyncStream<Void>.makeStream()
+        let prepTask = Task {
+            for await _ in prepGate.stream { break }
+            return try await bridgeWithCancellingPrep.applyLockScreen(wallpaper: videoItem)
+        }
+        prepTrigger.bind { prepTask.cancel() }
+        prepGate.continuation.finish()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await prepTask.value
+        }
+        #expect(bridgeMockApplier.calls().isEmpty)
+        #expect(await bridgeWithCancellingPrep.activeLockScreenWallpaperID() == nil)
+
+        // 4. LockScreenWallpaperBridge.applyLockScreen when DesktopImageApplying throws non-CancellationError under cancellation.
+        let lockDesktopTrigger = CancellationTrigger()
+        let lockDesktopApplier = MockDesktopImageApplier(
+            stubbedError: WallpaperEngineError.displayNotFound("1"),
+            onCall: { lockDesktopTrigger.cancel() }
+        )
+        let lockStaticApplier = StaticWallpaperApplier(
+            thumbnailGenerator: ThumbnailGenerator(paths: paths),
+            imageApplier: lockDesktopApplier,
+            logger: logger
+        )
+        let bridgeWithCancellingDesktop = LockScreenWallpaperBridge(
+            stateStore: stateStore,
+            staticApplier: lockStaticApplier,
+            videoConverter: VideoConversionService(paths: paths, logger: logger),
+            logger: logger
+        )
+
+        let lockDesktopGate = AsyncStream<Void>.makeStream()
+        let lockDesktopTask = Task {
+            for await _ in lockDesktopGate.stream { break }
+            return try await bridgeWithCancellingDesktop.applyLockScreen(wallpaper: imageItem)
+        }
+        lockDesktopTrigger.bind { lockDesktopTask.cancel() }
+        lockDesktopGate.continuation.finish()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await lockDesktopTask.value
+        }
+        #expect(await bridgeWithCancellingDesktop.activeLockScreenWallpaperID() == nil)
+
+        let logs = await logger.readLogs()
+        #expect(!logs.contains("[ERROR]"))
+        #expect(!logs.contains("[WARNING]"))
     }
 
     @Test("LockScreenWallpaperBridge arbitrates static sync and prepares lock screen asset")

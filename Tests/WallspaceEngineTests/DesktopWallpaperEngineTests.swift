@@ -164,6 +164,7 @@ private final class MockWallpaperSurface: WallpaperSurfaceControlling {
     private(set) var ensureDesktopOrderCount = 0
     private(set) var clearAndCloseCount = 0
     private(set) var lastFallbackImageURL: URL?
+    var stubbedStaticImageError: (any Error)?
     private var lastFailureHandler: (@Sendable (String) -> Void)?
 
     init(display: DisplayDescriptor) {
@@ -192,6 +193,9 @@ private final class MockWallpaperSurface: WallpaperSurfaceControlling {
     }
 
     func displayStaticImage(url: URL) throws {
+        if let stubbedStaticImageError {
+            throw stubbedStaticImageError
+        }
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw WallpaperEngineError.sourceFileMissing(url.path)
         }
@@ -320,6 +324,56 @@ private final class MockDesktopImageApplier: DesktopImageApplying, @unchecked Se
     }
 }
 
+private final class EngineCancellationTrigger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var action: (@Sendable () -> Void)?
+    private var triggered = false
+
+    func bind(_ cancelAction: @escaping @Sendable () -> Void) {
+        let shouldTrigger: Bool
+        lock.lock()
+        action = cancelAction
+        shouldTrigger = triggered
+        lock.unlock()
+        if shouldTrigger {
+            cancelAction()
+        }
+    }
+
+    func cancel() {
+        let target: (@Sendable () -> Void)?
+        lock.lock()
+        triggered = true
+        target = action
+        lock.unlock()
+        target?()
+    }
+}
+
+private final class HookedStaticFrameProvider: StaticFrameProviding, @unchecked Sendable {
+    private let fallback: ThumbnailGenerator
+    private let onRequest: @Sendable (WallpaperItem) -> Void
+    private let errorToThrow: (any Error)?
+
+    init(
+        fallback: ThumbnailGenerator,
+        errorToThrow: (any Error)? = nil,
+        onRequest: @escaping @Sendable (WallpaperItem) -> Void
+    ) {
+        self.fallback = fallback
+        self.errorToThrow = errorToThrow
+        self.onRequest = onRequest
+    }
+
+    func staticFrameURL(for item: WallpaperItem) async throws -> URL {
+        onRequest(item)
+        if let errorToThrow {
+            throw errorToThrow
+        }
+        return try await fallback.staticFrameURL(for: item)
+    }
+}
+
 private final class WarningCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var messages: [String] = []
@@ -393,7 +447,10 @@ struct DesktopWallpaperEngineTests {
         )
     }
 
-    private func makeHarness(displays: [DisplayDescriptor]) throws -> TestHarness {
+    private func makeHarness(
+        displays: [DisplayDescriptor],
+        staticFrameProvider: (any StaticFrameProviding)? = nil
+    ) throws -> TestHarness {
         let baseURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("WallspaceEngineCoordinatorTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
@@ -430,7 +487,7 @@ struct DesktopWallpaperEngineTests {
         let engine = DesktopWallpaperEngine(
             stateStore: stateStore,
             library: library,
-            thumbnailGenerator: thumbnailGenerator,
+            staticFrameProvider: staticFrameProvider ?? thumbnailGenerator,
             staticApplier: staticApplier,
             lockScreenBridge: lockScreenBridge,
             screenProvider: screenProvider,
@@ -926,5 +983,290 @@ struct DesktopWallpaperEngineTests {
         #expect(restoredSurface.currentContent == .staticImage(expectedFallbackURL))
         let logs = await harness.logger.readLogs()
         #expect(logs.contains("[ERROR]"))
+    }
+
+    @Test("Playback failure without static fallback removes closed surface so space, wake, and reconcile do not reorder dead window")
+    func testPlaybackFailureWithoutStaticFallbackRemovesClosedSurface() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true),
+            makeDisplay(id: "2", cgID: 2, frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+        ]
+        let harness = try makeHarness(displays: displays)
+        defer { harness.cleanup() }
+
+        let healthyVideo = try await importVideo(named: "healthy_video", into: harness)
+        let corruptVideoURL = harness.baseURL.appendingPathComponent("corrupt_no_fallback.mp4")
+        try Data("not-a-valid-mp4".utf8).write(to: corruptVideoURL)
+        let corruptVideo = WallpaperItem(
+            title: "Corrupt No Fallback",
+            category: "Abstract",
+            mediaKind: .video,
+            sourceKind: .copiedImport,
+            filePath: corruptVideoURL.path,
+            metadata: WallpaperMetadata(width: 160, height: 90),
+            availability: .available
+        )
+
+        let collector = WarningCollector()
+        harness.engine.onWarning = { message in
+            collector.record(message)
+        }
+
+        await harness.engine.startAndRestore()
+        try await harness.engine.applyToAllDisplays(healthyVideo)
+        try await harness.engine.apply(corruptVideo, toDisplay: "1")
+
+        let surface1 = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        let surface2 = try #require(harness.createdSurfaces.latestByDisplay["2"])
+        #expect(surface1.lastFallbackImageURL == nil)
+
+        let failureHandler = try #require(surface1.capturedFailureHandler())
+        failureHandler("corrupt stream without fallback")
+
+        let gotWarning = try await waitUntil {
+            !collector.warnings().isEmpty && surface1.clearAndCloseCount == 1
+        }
+        #expect(gotWarning)
+        #expect(collector.warnings().count == 1)
+        #expect(surface1.currentContent == .none)
+        #expect(harness.engine.activeAssignments["1"] == nil)
+        #expect(harness.engine.activeAssignments["2"] == healthyVideo.id)
+
+        let logs = await harness.logger.readLogs()
+        #expect(logs.contains("[ERROR]"))
+
+        // Duplicate stale callback for the closed surface must be ignored.
+        failureHandler("duplicate callback after close")
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(collector.warnings().count == 1)
+        #expect(surface1.clearAndCloseCount == 1)
+
+        // Space and wake events must not call ensureDesktopOrder on the closed dead surface.
+        let order1Before = surface1.ensureDesktopOrderCount
+        let order2Before = surface2.ensureDesktopOrderCount
+        harness.monitorObserver.emit(.activeSpaceChanged)
+        harness.monitorObserver.emit(.systemDidWake)
+
+        let handledSpaceAndWake = try await waitUntil {
+            surface2.ensureDesktopOrderCount >= order2Before + 2
+        }
+        #expect(handledSpaceAndWake)
+        #expect(surface1.ensureDesktopOrderCount == order1Before)
+
+        // With no playable assignment for display "1", reconcileDisplays() must not reorder dead surface1.
+        _ = try await harness.stateStore.update { state in
+            state.globalDesktopWallpaperID = nil
+            state.perMonitorOverrides = ["2": healthyVideo.id]
+        }
+        await harness.engine.reconcileDisplays()
+        #expect(surface1.ensureDesktopOrderCount == order1Before)
+        #expect(harness.createdSurfaces.latestByDisplay["1"] === surface1)
+
+        // With a valid global fallback restored, reconcileDisplays() creates a fresh surface instead of touching dead surface1.
+        _ = try await harness.stateStore.update { state in
+            state.globalDesktopWallpaperID = healthyVideo.id
+            state.perMonitorOverrides = ["2": healthyVideo.id]
+        }
+        await harness.engine.reconcileDisplays()
+        let replacedSurface1 = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        #expect(replacedSurface1 !== surface1)
+        #expect(replacedSurface1.currentContent == .video(URL(fileURLWithPath: healthyVideo.filePath)))
+        #expect(surface1.ensureDesktopOrderCount == order1Before)
+    }
+
+    @Test("Failed static image render for library-registered item preserves state.json on both applyToAllDisplays and apply(_:toDisplay:)")
+    func testFailedStaticImageRenderPreservesStateStoreOnApplyAllAndSingleDisplay() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true),
+            makeDisplay(id: "2", cgID: 2, frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+        ]
+        let harness = try makeHarness(displays: displays)
+        defer { harness.cleanup() }
+
+        let video1 = try await importVideo(named: "state_video_1", into: harness)
+        let video2 = try await importVideo(named: "state_video_2", into: harness)
+        let corruptImage = try await importImage(named: "library_corrupt_image", into: harness)
+        try Data("not-a-valid-png".utf8).write(to: URL(fileURLWithPath: corruptImage.filePath))
+
+        _ = try await harness.stateStore.update { state in
+            state.globalDesktopWallpaperID = video1.id
+            state.perMonitorOverrides = ["2": video2.id]
+        }
+
+        // Before any surfaces exist: both apply(_:toDisplay:) and applyToAllDisplays must leave state.json untouched.
+        await #expect(throws: WallpaperEngineError.self) {
+            try await harness.engine.apply(corruptImage, toDisplay: "1")
+        }
+        let stateAfterPreSurfaceSingle = await AppStateStore(paths: harness.paths, persistence: harness.persistence).load()
+        #expect(stateAfterPreSurfaceSingle.globalDesktopWallpaperID == video1.id)
+        #expect(stateAfterPreSurfaceSingle.perMonitorOverrides == ["2": video2.id])
+
+        await #expect(throws: WallpaperEngineError.self) {
+            try await harness.engine.applyToAllDisplays(corruptImage)
+        }
+        let stateAfterPreSurfaceAll = await AppStateStore(paths: harness.paths, persistence: harness.persistence).load()
+        #expect(stateAfterPreSurfaceAll.globalDesktopWallpaperID == video1.id)
+        #expect(stateAfterPreSurfaceAll.perMonitorOverrides == ["2": video2.id])
+
+        // With active surfaces running: failures must preserve both live surfaces and state.json.
+        await harness.engine.startAndRestore()
+        let surface1 = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        let surface2 = try #require(harness.createdSurfaces.latestByDisplay["2"])
+        #expect(harness.engine.activeAssignments == ["1": video1.id, "2": video2.id])
+
+        await #expect(throws: WallpaperEngineError.self) {
+            try await harness.engine.apply(corruptImage, toDisplay: "1")
+        }
+        #expect(surface1.currentContent == .video(URL(fileURLWithPath: video1.filePath)))
+        #expect(harness.engine.activeAssignments == ["1": video1.id, "2": video2.id])
+        let stateAfterActiveSingle = await AppStateStore(paths: harness.paths, persistence: harness.persistence).load()
+        #expect(stateAfterActiveSingle.globalDesktopWallpaperID == video1.id)
+        #expect(stateAfterActiveSingle.perMonitorOverrides == ["2": video2.id])
+
+        await #expect(throws: WallpaperEngineError.self) {
+            try await harness.engine.applyToAllDisplays(corruptImage)
+        }
+        #expect(surface1.currentContent == .video(URL(fileURLWithPath: video1.filePath)))
+        #expect(surface2.currentContent == .video(URL(fileURLWithPath: video2.filePath)))
+        #expect(harness.engine.activeAssignments == ["1": video1.id, "2": video2.id])
+        let stateAfterActiveAll = await AppStateStore(paths: harness.paths, persistence: harness.persistence).load()
+        #expect(stateAfterActiveAll.globalDesktopWallpaperID == video1.id)
+        #expect(stateAfterActiveAll.perMonitorOverrides == ["2": video2.id])
+
+        // Reconcile confirms persisted state still resolves to video1 and video2 instead of corruptImage.
+        await harness.engine.reconcileDisplays()
+        #expect(surface1.currentContent == .video(URL(fileURLWithPath: video1.filePath)))
+        #expect(surface2.currentContent == .video(URL(fileURLWithPath: video2.filePath)))
+        #expect(harness.engine.activeAssignments == ["1": video1.id, "2": video2.id])
+    }
+
+    @Test("Multi-display partial render failure rolls back prior displays and mid-flight cancellation preserves state.json")
+    func testPartialMultiDisplayFailureRollbackAndMidFlightCancellationPreserveState() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true),
+            makeDisplay(id: "2", cgID: 2, frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+        ]
+        let trigger = EngineCancellationTrigger()
+        let baseURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WallspaceEngineCancellationPaths-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+        let tempPaths = StoragePaths.temporary(baseURL: baseURL)
+        try tempPaths.ensureDirectoriesExist()
+        let cancellingProvider = HookedStaticFrameProvider(
+            fallback: ThumbnailGenerator(paths: tempPaths),
+            errorToThrow: MediaPipelineError.thumbnailGenerationFailed(baseURL.appendingPathComponent("cancelled.mp4"))
+        ) { _ in
+            trigger.cancel()
+        }
+
+        let harness = try makeHarness(displays: displays, staticFrameProvider: cancellingProvider)
+        defer { harness.cleanup() }
+
+        let video1 = try await importVideo(named: "rollback_v1", into: harness)
+        let video2 = try await importVideo(named: "rollback_v2", into: harness)
+        let validImage = try await importImage(named: "rollback_img", into: harness)
+
+        _ = try await harness.stateStore.update { state in
+            state.globalDesktopWallpaperID = video1.id
+            state.perMonitorOverrides = ["2": video2.id]
+        }
+        await harness.engine.startAndRestore()
+
+        let surface1 = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        let surface2 = try #require(harness.createdSurfaces.latestByDisplay["2"])
+
+        // Force display "2" to fail after display "1" renders validImage; display "1" must roll back to video1.
+        surface2.stubbedStaticImageError = WallpaperEngineError.staticFrameUnavailable(validImage.id)
+        await #expect(throws: WallpaperEngineError.staticFrameUnavailable(validImage.id)) {
+            try await harness.engine.applyToAllDisplays(validImage)
+        }
+        surface2.stubbedStaticImageError = nil
+
+        #expect(surface1.currentContent == .video(URL(fileURLWithPath: video1.filePath)))
+        #expect(surface2.currentContent == .video(URL(fileURLWithPath: video2.filePath)))
+        #expect(harness.engine.activeAssignments == ["1": video1.id, "2": video2.id])
+        let persistedAfterRollback = await harness.stateStore.currentState()
+        #expect(persistedAfterRollback.globalDesktopWallpaperID == video1.id)
+        #expect(persistedAfterRollback.perMonitorOverrides == ["2": video2.id])
+
+        // Mid-flight cancellation during resolveFallbackURL must propagate CancellationError and preserve state.json.
+        let cancelGate = AsyncStream<Void>.makeStream()
+        let cancelTask = Task {
+            for await _ in cancelGate.stream { break }
+            try await harness.engine.applyToAllDisplays(video2)
+        }
+        trigger.bind { cancelTask.cancel() }
+        cancelGate.continuation.finish()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelTask.value
+        }
+
+        let persistedAfterCancel = await AppStateStore(paths: harness.paths, persistence: harness.persistence).load()
+        #expect(persistedAfterCancel.globalDesktopWallpaperID == video1.id)
+        #expect(persistedAfterCancel.perMonitorOverrides == ["2": video2.id])
+        #expect(harness.engine.activeAssignments == ["1": video1.id, "2": video2.id])
+    }
+
+    @Test("apply(_:toDisplay:) under active Lock Screen override suppresses DesktopImageApplying while rendering in window")
+    func testApplyToDisplayUnderLockScreenOverrideSuppressesStaticSync() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true),
+            makeDisplay(id: "2", cgID: 2, frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+        ]
+        let harness = try makeHarness(displays: displays)
+        defer { harness.cleanup() }
+
+        let lockItem = try await importVideo(named: "lock_override_item", into: harness)
+        let desktopVideo = try await importVideo(named: "pin_video", into: harness)
+        let desktopImage = try await importImage(named: "pin_image", into: harness)
+
+        _ = try await harness.lockScreenBridge.applyLockScreen(wallpaper: lockItem)
+        #expect(await harness.lockScreenBridge.shouldSuppressDesktopStaticSync() == true)
+        harness.desktopApplier.reset()
+
+        try await harness.engine.apply(desktopVideo, toDisplay: "2")
+        let surface2 = try #require(harness.createdSurfaces.latestByDisplay["2"])
+        #expect(surface2.currentContent == .video(URL(fileURLWithPath: desktopVideo.filePath)))
+        #expect(harness.desktopApplier.calls().isEmpty)
+
+        try await harness.engine.apply(desktopImage, toDisplay: "1")
+        let surface1 = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        #expect(surface1.currentContent == .staticImage(URL(fileURLWithPath: desktopImage.filePath)))
+        #expect(harness.desktopApplier.calls().isEmpty)
+
+        try await harness.lockScreenBridge.clearLockScreenOverride()
+        #expect(await harness.lockScreenBridge.shouldSuppressDesktopStaticSync() == false)
+
+        await harness.engine.reapplyAll()
+        let syncCalls = harness.desktopApplier.calls()
+        #expect(syncCalls.count == 2)
+        #expect(syncCalls.contains(MockDesktopImageApplier.Call(url: URL(fileURLWithPath: desktopImage.filePath), displayID: "1")))
+        #expect(syncCalls.contains { $0.displayID == "2" })
+    }
+
+    @Test("startAndRestore invoked from an already-cancelled task does not start monitorObserver")
+    func testStartAndRestoreWhenAlreadyCancelledDoesNotStartMonitoring() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true)
+        ]
+        let harness = try makeHarness(displays: displays)
+        defer { harness.cleanup() }
+
+        let video = try await importVideo(named: "cancelled_start_video", into: harness)
+        _ = try await harness.stateStore.setGlobalDesktopWallpaper(video.id)
+
+        let gate = AsyncStream<Void>.makeStream()
+        let task = Task { @MainActor in
+            for await _ in gate.stream { break }
+            await harness.engine.startAndRestore()
+        }
+        task.cancel()
+        gate.continuation.finish()
+        await task.value
+
+        #expect(harness.monitorObserver.startCount == 0)
+        #expect(harness.createdSurfaces.allSurfaces.isEmpty)
+        #expect(harness.engine.activeAssignments.isEmpty)
     }
 }

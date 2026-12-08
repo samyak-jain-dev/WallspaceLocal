@@ -91,7 +91,7 @@ public final class DesktopWallpaperEngine {
 
     private let stateStore: AppStateStore
     private let library: LocalLibraryStore
-    private let thumbnailGenerator: ThumbnailGenerator
+    private let thumbnailGenerator: any StaticFrameProviding
     private let staticApplier: StaticWallpaperApplier
     private let lockScreenBridge: any LockScreenWallpaperControlling
     private let screenProvider: any ScreenProviding
@@ -130,6 +130,28 @@ public final class DesktopWallpaperEngine {
         self.logger = logger
     }
 
+    init(
+        stateStore: AppStateStore,
+        library: LocalLibraryStore,
+        staticFrameProvider: any StaticFrameProviding,
+        staticApplier: StaticWallpaperApplier,
+        lockScreenBridge: any LockScreenWallpaperControlling,
+        screenProvider: any ScreenProviding = SystemScreenProvider(),
+        monitorObserver: any MonitorObserving = MonitorObserver(),
+        surfaceFactory: @escaping SurfaceFactory = { DesktopWallpaperWindow(display: $0) },
+        logger: AppLogger? = nil
+    ) {
+        self.stateStore = stateStore
+        self.library = library
+        self.thumbnailGenerator = staticFrameProvider
+        self.staticApplier = staticApplier
+        self.lockScreenBridge = lockScreenBridge
+        self.screenProvider = screenProvider
+        self.monitorObserver = monitorObserver
+        self.surfaceFactory = surfaceFactory
+        self.logger = logger
+    }
+
     deinit {
         taskTracker.cancelAll()
         if taskTracker.consumeObservingIfActive() {
@@ -142,6 +164,7 @@ public final class DesktopWallpaperEngine {
     }
 
     public func startAndRestore() async {
+        guard !Task.isCancelled else { return }
         startMonitoring()
         let expectedEpoch = engineEpoch
         await withOperationLock {
@@ -163,29 +186,23 @@ public final class DesktopWallpaperEngine {
             guard engineEpoch == expectedEpoch else { return }
             try StaticWallpaperApplier.validateAvailableRegularFile(for: item)
 
-            let updatedState = try await stateStore.update { state in
-                state.perMonitorOverrides.removeAll()
-                state.globalDesktopWallpaperID = item.id
-            }
-            try Task.checkCancellation()
-            guard engineEpoch == expectedEpoch else { return }
-
             let fallbackURL = try await resolveFallbackURL(for: item)
             try Task.checkCancellation()
             guard engineEpoch == expectedEpoch else { return }
 
             let displays = deduplicatedDisplays()
             let connectedIDs = Set(displays.map(\.displayID))
-            teardownDisconnectedSurfaces(connectedIDs: connectedIDs)
-
-            for display in displays {
-                try renderItem(
-                    item,
-                    on: display,
-                    fallbackURL: fallbackURL,
-                    expectedEpoch: expectedEpoch
-                )
+            guard let updatedState = try await renderAndPersistAllDisplaysLocked(
+                item,
+                displays: displays,
+                connectedIDs: connectedIDs,
+                fallbackURL: fallbackURL,
+                expectedEpoch: expectedEpoch
+            ), engineEpoch == expectedEpoch else {
+                return
             }
+
+            try Task.checkCancellation()
 
             if updatedState.syncStaticDesktopImage,
                !(await lockScreenBridge.shouldSuppressDesktopStaticSync()) {
@@ -211,13 +228,6 @@ public final class DesktopWallpaperEngine {
                 throw WallpaperEngineError.displayNotFound(displayID)
             }
 
-            let updatedState = try await stateStore.setPerMonitorOverride(
-                displayID: displayID,
-                wallpaperID: item.id
-            )
-            try Task.checkCancellation()
-            guard engineEpoch == expectedEpoch else { return }
-
             let fallbackURL = try await resolveFallbackURL(for: item)
             try Task.checkCancellation()
             guard engineEpoch == expectedEpoch else { return }
@@ -228,6 +238,22 @@ public final class DesktopWallpaperEngine {
                 fallbackURL: fallbackURL,
                 expectedEpoch: expectedEpoch
             )
+
+            let updatedState: AppStateDocument
+            do {
+                try Task.checkCancellation()
+                guard engineEpoch == expectedEpoch else { return }
+                updatedState = try await stateStore.setPerMonitorOverride(
+                    displayID: displayID,
+                    wallpaperID: item.id
+                )
+            } catch {
+                await rollbackModifiedDisplaysLocked([displayID], expectedEpoch: expectedEpoch)
+                throw error
+            }
+
+            guard engineEpoch == expectedEpoch else { return }
+            try Task.checkCancellation()
 
             if updatedState.syncStaticDesktopImage,
                !(await lockScreenBridge.shouldSuppressDesktopStaticSync()) {
@@ -402,60 +428,19 @@ public final class DesktopWallpaperEngine {
                 continue
             }
 
-            let candidates = await resolveCandidateItems(
-                for: display.displayID,
+            if let applied = await restoreDisplayLocked(
+                display,
                 state: state,
-                itemsByID: itemsByID
-            )
-            guard !Task.isCancelled, engineEpoch == expectedEpoch else {
-                return
+                itemsByID: itemsByID,
+                fallbackCache: &fallbackCache,
+                expectedEpoch: expectedEpoch
+            ) {
+                appliedByDisplay.append(applied)
             }
+        }
 
-            var renderedCandidate: (item: WallpaperItem, usedOverride: Bool)?
-            for candidate in candidates {
-                let fallbackURL: URL?
-                if let cached = fallbackCache[candidate.item.id] {
-                    fallbackURL = cached
-                } else {
-                    do {
-                        let resolved = try await resolveFallbackURL(for: candidate.item)
-                        fallbackCache[candidate.item.id] = resolved
-                        fallbackURL = resolved
-                    } catch is CancellationError {
-                        return
-                    } catch {
-                        fallbackCache[candidate.item.id] = nil
-                        fallbackURL = nil
-                    }
-                }
-
-                guard !Task.isCancelled, engineEpoch == expectedEpoch else {
-                    return
-                }
-
-                do {
-                    try renderItem(
-                        candidate.item,
-                        on: display,
-                        fallbackURL: fallbackURL,
-                        expectedEpoch: expectedEpoch
-                    )
-                    renderedCandidate = candidate
-                    break
-                } catch {
-                    await logger?.log(
-                        .warning,
-                        category: "DesktopWallpaperEngine",
-                        "Failed to render wallpaper \(candidate.item.id.uuidString) on display \(display.displayID): \(error.localizedDescription)"
-                    )
-                }
-            }
-
-            if let renderedCandidate {
-                appliedByDisplay.append((display, renderedCandidate.item, renderedCandidate.usedOverride))
-            } else {
-                teardownSurface(forDisplayID: display.displayID)
-            }
+        guard !Task.isCancelled, engineEpoch == expectedEpoch else {
+            return
         }
 
         if reapplyExistingSurfaces {
@@ -525,6 +510,141 @@ public final class DesktopWallpaperEngine {
         }
 
         return candidates
+    }
+
+    private func renderAndPersistAllDisplaysLocked(
+        _ item: WallpaperItem,
+        displays: [DisplayDescriptor],
+        connectedIDs: Set<String>,
+        fallbackURL: URL?,
+        expectedEpoch: UInt64
+    ) async throws -> AppStateDocument? {
+        var modifiedDisplays: [String] = []
+        do {
+            for display in displays {
+                try Task.checkCancellation()
+                guard engineEpoch == expectedEpoch else {
+                    await rollbackModifiedDisplaysLocked(modifiedDisplays, expectedEpoch: expectedEpoch)
+                    return nil
+                }
+                try renderItem(
+                    item,
+                    on: display,
+                    fallbackURL: fallbackURL,
+                    expectedEpoch: expectedEpoch
+                )
+                modifiedDisplays.append(display.displayID)
+            }
+
+            try Task.checkCancellation()
+            guard engineEpoch == expectedEpoch else {
+                await rollbackModifiedDisplaysLocked(modifiedDisplays, expectedEpoch: expectedEpoch)
+                return nil
+            }
+
+            let updatedState = try await stateStore.update { state in
+                state.perMonitorOverrides.removeAll()
+                state.globalDesktopWallpaperID = item.id
+            }
+            guard engineEpoch == expectedEpoch else { return nil }
+            teardownDisconnectedSurfaces(connectedIDs: connectedIDs)
+            return updatedState
+        } catch {
+            await rollbackModifiedDisplaysLocked(modifiedDisplays, expectedEpoch: expectedEpoch)
+            throw error
+        }
+    }
+
+    private func restoreDisplayLocked(
+        _ display: DisplayDescriptor,
+        state: AppStateDocument,
+        itemsByID: [UUID: WallpaperItem],
+        fallbackCache: inout [UUID: URL?],
+        expectedEpoch: UInt64
+    ) async -> (display: DisplayDescriptor, item: WallpaperItem, usedOverride: Bool)? {
+        let candidates = await resolveCandidateItems(
+            for: display.displayID,
+            state: state,
+            itemsByID: itemsByID
+        )
+        guard !Task.isCancelled, engineEpoch == expectedEpoch else {
+            return nil
+        }
+
+        for candidate in candidates {
+            let fallbackURL: URL?
+            if let cached = fallbackCache[candidate.item.id] {
+                fallbackURL = cached
+            } else {
+                do {
+                    let resolved = try await resolveFallbackURL(for: candidate.item)
+                    fallbackCache[candidate.item.id] = resolved
+                    fallbackURL = resolved
+                } catch is CancellationError {
+                    return nil
+                } catch {
+                    fallbackCache[candidate.item.id] = nil
+                    fallbackURL = nil
+                }
+            }
+
+            guard !Task.isCancelled, engineEpoch == expectedEpoch else {
+                return nil
+            }
+
+            do {
+                try renderItem(
+                    candidate.item,
+                    on: display,
+                    fallbackURL: fallbackURL,
+                    expectedEpoch: expectedEpoch
+                )
+                return (display, candidate.item, candidate.usedOverride)
+            } catch {
+                await logger?.log(
+                    .warning,
+                    category: "DesktopWallpaperEngine",
+                    "Failed to render wallpaper \(candidate.item.id.uuidString) on display \(display.displayID): \(error.localizedDescription)"
+                )
+            }
+        }
+
+        teardownSurface(forDisplayID: display.displayID)
+        return nil
+    }
+
+    // Run inside an uncancelled Task so caller cancellation still restores pre-existing surfaces cleanly.
+    private func rollbackModifiedDisplaysLocked(_ displayIDs: [String], expectedEpoch: UInt64) async {
+        guard !displayIDs.isEmpty, engineEpoch == expectedEpoch else { return }
+
+        await Task { @MainActor [self] in
+            guard engineEpoch == expectedEpoch else { return }
+            let state = await stateStore.currentState()
+            let items = await library.allItems()
+            guard engineEpoch == expectedEpoch else { return }
+
+            let displaysByID = Dictionary(
+                deduplicatedDisplays().map { ($0.displayID, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let itemsByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var fallbackCache: [UUID: URL?] = [:]
+
+            for displayID in displayIDs {
+                guard engineEpoch == expectedEpoch else { return }
+                guard let display = displaysByID[displayID] else {
+                    teardownSurface(forDisplayID: displayID)
+                    continue
+                }
+                _ = await restoreDisplayLocked(
+                    display,
+                    state: state,
+                    itemsByID: itemsByID,
+                    fallbackCache: &fallbackCache,
+                    expectedEpoch: expectedEpoch
+                )
+            }
+        }.value
     }
 
     private func renderItem(
@@ -659,11 +779,30 @@ public final class DesktopWallpaperEngine {
                         )
                     }
                 }
+            }
 
-                if !hasStaticFallback {
-                    surface.clearAndClose()
-                    activeAssignments.removeValue(forKey: displayID)
+            guard engineEpoch == expectedEpoch,
+                  displayGeneration[displayID] == expectedGeneration else {
+                return
+            }
+
+            if !hasStaticFallback {
+                surface.clearAndClose()
+                surfaces.removeValue(forKey: displayID)
+                activeAssignments.removeValue(forKey: displayID)
+            }
+
+            // Defer generation invalidation until after error logging and onWarning for expectedGeneration.
+            defer {
+                if !hasStaticFallback,
+                   engineEpoch == expectedEpoch,
+                   displayGeneration[displayID] == expectedGeneration {
+                    displayGeneration[displayID] = expectedGeneration &+ 1
                 }
+            }
+
+            guard !Task.isCancelled else {
+                return
             }
 
             if hasStaticFallback {
@@ -710,6 +849,7 @@ public final class DesktopWallpaperEngine {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             await logger?.log(
                 .warning,
                 category: "DesktopWallpaperEngine",
@@ -725,6 +865,7 @@ public final class DesktopWallpaperEngine {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             await logger?.log(
                 .warning,
                 category: "DesktopWallpaperEngine",

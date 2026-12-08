@@ -53,8 +53,14 @@ public enum WallpaperEngineError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
+internal protocol StaticFrameProviding: Sendable {
+    func staticFrameURL(for item: WallpaperItem) async throws -> URL
+}
+
+extension ThumbnailGenerator: StaticFrameProviding {}
+
 public actor StaticWallpaperApplier {
-    private let thumbnailGenerator: ThumbnailGenerator
+    private let thumbnailGenerator: any StaticFrameProviding
     private let imageApplier: any DesktopImageApplying
     private let logger: AppLogger?
 
@@ -64,6 +70,16 @@ public actor StaticWallpaperApplier {
         logger: AppLogger? = nil
     ) {
         self.thumbnailGenerator = thumbnailGenerator
+        self.imageApplier = imageApplier
+        self.logger = logger
+    }
+
+    init(
+        staticFrameProvider: any StaticFrameProviding,
+        imageApplier: any DesktopImageApplying = SystemDesktopImageApplier(),
+        logger: AppLogger? = nil
+    ) {
+        self.thumbnailGenerator = staticFrameProvider
         self.imageApplier = imageApplier
         self.logger = logger
     }
@@ -81,6 +97,7 @@ public actor StaticWallpaperApplier {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                try Task.checkCancellation()
                 throw WallpaperEngineError.staticFrameUnavailable(item.id)
             }
         }
@@ -96,6 +113,7 @@ public actor StaticWallpaperApplier {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             await logger?.log(
                 .error,
                 category: "StaticWallpaperApplier",
