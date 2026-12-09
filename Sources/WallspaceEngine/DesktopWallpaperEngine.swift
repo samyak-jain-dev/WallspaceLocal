@@ -192,12 +192,18 @@ public final class DesktopWallpaperEngine {
 
             let displays = deduplicatedDisplays()
             let connectedIDs = Set(displays.map(\.displayID))
-            guard let updatedState = try await renderAndPersistAllDisplaysLocked(
+            guard let updatedState = try await renderAndPersistDisplaysLocked(
                 item,
-                displays: displays,
+                targetDisplays: displays,
                 connectedIDs: connectedIDs,
                 fallbackURL: fallbackURL,
-                expectedEpoch: expectedEpoch
+                expectedEpoch: expectedEpoch,
+                persistState: {
+                    try await stateStore.update { state in
+                        state.perMonitorOverrides.removeAll()
+                        state.globalDesktopWallpaperID = item.id
+                    }
+                }
             ), engineEpoch == expectedEpoch else {
                 return
             }
@@ -209,6 +215,83 @@ public final class DesktopWallpaperEngine {
                 try Task.checkCancellation()
                 guard engineEpoch == expectedEpoch else { return }
                 try await syncStaticImage(for: item, displayID: nil)
+            }
+        }
+    }
+
+    public func applyToUnifiedDisplays(_ item: WallpaperItem) async throws {
+        try StaticWallpaperApplier.validateAvailableRegularFile(for: item)
+
+        let expectedEpoch = engineEpoch
+        try await withThrowingOperationLock {
+            try Task.checkCancellation()
+            guard engineEpoch == expectedEpoch else { return }
+            try StaticWallpaperApplier.validateAvailableRegularFile(for: item)
+
+            let fallbackURL = try await resolveFallbackURL(for: item)
+            try Task.checkCancellation()
+            guard engineEpoch == expectedEpoch else { return }
+
+            let state = await stateStore.currentState()
+            let items = await library.allItems()
+            try Task.checkCancellation()
+            guard engineEpoch == expectedEpoch else { return }
+
+            let itemsByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let displays = deduplicatedDisplays()
+            let connectedIDs = Set(displays.map(\.displayID))
+
+            var unpinnedDisplays: [DisplayDescriptor] = []
+            var offlineOverrides: [(displayID: String, overrideID: UUID)] = []
+            for display in displays {
+                if let overrideID = state.perMonitorOverrides[display.displayID] {
+                    if let overrideItem = itemsByID[overrideID], isItemPlayable(overrideItem) {
+                        continue
+                    }
+                    offlineOverrides.append((display.displayID, overrideID))
+                }
+                unpinnedDisplays.append(display)
+            }
+
+            for entry in offlineOverrides {
+                await logger?.log(
+                    .warning,
+                    category: "DesktopWallpaperEngine",
+                    "Per-monitor override \(entry.overrideID.uuidString) for display \(entry.displayID) is offline or missing; applying unified wallpaper."
+                )
+            }
+
+            try Task.checkCancellation()
+            guard engineEpoch == expectedEpoch else { return }
+
+            guard let updatedState = try await renderAndPersistDisplaysLocked(
+                item,
+                targetDisplays: unpinnedDisplays,
+                connectedIDs: connectedIDs,
+                fallbackURL: fallbackURL,
+                expectedEpoch: expectedEpoch,
+                persistState: {
+                    try await stateStore.setGlobalDesktopWallpaper(item.id)
+                }
+            ), engineEpoch == expectedEpoch else {
+                return
+            }
+
+            try Task.checkCancellation()
+
+            if updatedState.syncStaticDesktopImage,
+               !(await lockScreenBridge.shouldSuppressDesktopStaticSync()) {
+                try Task.checkCancellation()
+                guard engineEpoch == expectedEpoch else { return }
+                if unpinnedDisplays.count == displays.count && updatedState.perMonitorOverrides.isEmpty {
+                    try await syncStaticImage(for: item, displayID: nil)
+                } else {
+                    for display in unpinnedDisplays {
+                        try Task.checkCancellation()
+                        guard engineEpoch == expectedEpoch else { return }
+                        try await syncStaticImage(for: item, displayID: display.displayID)
+                    }
+                }
             }
         }
     }
@@ -512,16 +595,17 @@ public final class DesktopWallpaperEngine {
         return candidates
     }
 
-    private func renderAndPersistAllDisplaysLocked(
+    private func renderAndPersistDisplaysLocked(
         _ item: WallpaperItem,
-        displays: [DisplayDescriptor],
+        targetDisplays: [DisplayDescriptor],
         connectedIDs: Set<String>,
         fallbackURL: URL?,
-        expectedEpoch: UInt64
+        expectedEpoch: UInt64,
+        persistState: @MainActor () async throws -> AppStateDocument
     ) async throws -> AppStateDocument? {
         var modifiedDisplays: [String] = []
         do {
-            for display in displays {
+            for display in targetDisplays {
                 try Task.checkCancellation()
                 guard engineEpoch == expectedEpoch else {
                     await rollbackModifiedDisplaysLocked(modifiedDisplays, expectedEpoch: expectedEpoch)
@@ -542,10 +626,7 @@ public final class DesktopWallpaperEngine {
                 return nil
             }
 
-            let updatedState = try await stateStore.update { state in
-                state.perMonitorOverrides.removeAll()
-                state.globalDesktopWallpaperID = item.id
-            }
+            let updatedState = try await persistState()
             guard engineEpoch == expectedEpoch else { return nil }
             teardownDisconnectedSurfaces(connectedIDs: connectedIDs)
             return updatedState

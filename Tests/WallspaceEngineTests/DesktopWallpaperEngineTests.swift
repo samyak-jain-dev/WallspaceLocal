@@ -1269,4 +1269,227 @@ struct DesktopWallpaperEngineTests {
         #expect(harness.createdSurfaces.allSurfaces.isEmpty)
         #expect(harness.engine.activeAssignments.isEmpty)
     }
+
+    @Test("applyToUnifiedDisplays updates unpinned displays, preserves playable overrides, falls back on offline overrides, and syncs static images")
+    func testApplyToUnifiedDisplaysPreservesPinnedOverridesAndSyncsUnpinned() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true),
+            makeDisplay(id: "2", cgID: 2, frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080)),
+            makeDisplay(id: "3", cgID: 3, frame: CGRect(x: 3360, y: 0, width: 1920, height: 1080))
+        ]
+        let harness = try makeHarness(displays: displays)
+        defer { harness.cleanup() }
+
+        let videoA = try await importVideo(named: "unified_a", into: harness)
+        let videoB = try await importVideo(named: "pinned_b", into: harness)
+        let imageC = try await importImage(named: "unified_c", into: harness)
+        let imageD = try await importImage(named: "unified_d", into: harness)
+
+        // Register a watched-folder item and remove its file so LocalLibraryStore marks it .offlineMissing.
+        let watchedFolder = harness.baseURL.appendingPathComponent("UnifiedWatched", isDirectory: true)
+        try FileManager.default.createDirectory(at: watchedFolder, withIntermediateDirectories: true)
+        let offlineSourceURL = watchedFolder.appendingPathComponent("offline_override.mp4")
+        try await CoordinatorTestFixtures.createSampleMP4(at: offlineSourceURL)
+        let scannedBefore = await harness.library.scanWatchedFolders([watchedFolder])
+        let offlineRegistered = try #require(scannedBefore.first { $0.filePath == MediaFileSupport.canonicalPath(for: offlineSourceURL) })
+        try FileManager.default.removeItem(at: offlineSourceURL)
+        let scannedAfter = await harness.library.scanWatchedFolders([watchedFolder])
+        let offlineItem = try #require(scannedAfter.first { $0.id == offlineRegistered.id })
+        #expect(offlineItem.availability == .offlineMissing)
+
+        // When no displays are pinned and perMonitorOverrides is empty, static sync uses displayID: nil.
+        harness.desktopApplier.reset()
+        try await harness.engine.applyToUnifiedDisplays(imageC)
+        let surface1 = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        let surface2 = try #require(harness.createdSurfaces.latestByDisplay["2"])
+        let surface3 = try #require(harness.createdSurfaces.latestByDisplay["3"])
+
+        #expect(surface1.currentContent == .staticImage(URL(fileURLWithPath: imageC.filePath)))
+        #expect(surface2.currentContent == .staticImage(URL(fileURLWithPath: imageC.filePath)))
+        #expect(surface3.currentContent == .staticImage(URL(fileURLWithPath: imageC.filePath)))
+        #expect(harness.engine.activeAssignments == ["1": imageC.id, "2": imageC.id, "3": imageC.id])
+        #expect(harness.desktopApplier.calls() == [
+            MockDesktopImageApplier.Call(url: URL(fileURLWithPath: imageC.filePath), displayID: nil)
+        ])
+
+        // Pin display "2" with videoB, and record an offline override on "3" plus a disconnected override on "99".
+        try await harness.engine.apply(videoB, toDisplay: "2")
+        _ = try await harness.stateStore.update { state in
+            state.perMonitorOverrides["3"] = offlineItem.id
+            state.perMonitorOverrides["99"] = videoB.id
+        }
+
+        let surface2VideoCountBefore = surface2.displayVideoCount
+        let surface2ImageCountBefore = surface2.displayStaticImageCount
+        harness.desktopApplier.reset()
+
+        try await harness.engine.applyToUnifiedDisplays(imageD)
+
+        #expect(surface1.currentContent == .staticImage(URL(fileURLWithPath: imageD.filePath)))
+        #expect(surface2.currentContent == .video(URL(fileURLWithPath: videoB.filePath)))
+        #expect(surface2.displayVideoCount == surface2VideoCountBefore)
+        #expect(surface2.displayStaticImageCount == surface2ImageCountBefore)
+        #expect(surface3.currentContent == .staticImage(URL(fileURLWithPath: imageD.filePath)))
+        #expect(harness.engine.activeAssignments == ["1": imageD.id, "2": videoB.id, "3": imageD.id])
+
+        let stateAfterPinnedApply = await harness.stateStore.currentState()
+        #expect(stateAfterPinnedApply.globalDesktopWallpaperID == imageD.id)
+        #expect(stateAfterPinnedApply.perMonitorOverrides == [
+            "2": videoB.id,
+            "3": offlineItem.id,
+            "99": videoB.id
+        ])
+
+        let syncCalls = harness.desktopApplier.calls()
+        #expect(syncCalls.count == 2)
+        #expect(syncCalls.contains(MockDesktopImageApplier.Call(url: URL(fileURLWithPath: imageD.filePath), displayID: "1")))
+        #expect(syncCalls.contains(MockDesktopImageApplier.Call(url: URL(fileURLWithPath: imageD.filePath), displayID: "3")))
+        #expect(!syncCalls.contains(where: { $0.displayID == "2" || $0.displayID == nil }))
+
+        // If connected displays are unpinned while a disconnected override ("99") exists, static sync still targets connected displays individually.
+        _ = try await harness.stateStore.update { state in
+            state.perMonitorOverrides = ["99": videoB.id]
+        }
+        harness.desktopApplier.reset()
+        try await harness.engine.applyToUnifiedDisplays(videoA)
+        let connectedOnlyCalls = harness.desktopApplier.calls()
+        #expect(connectedOnlyCalls.count == 3)
+        #expect(Set(connectedOnlyCalls.compactMap(\.displayID)) == Set(["1", "2", "3"]))
+        #expect(!connectedOnlyCalls.contains(where: { $0.displayID == nil }))
+    }
+
+    @Test("applyToUnifiedDisplays respects Lock Screen suppression, validates inputs, and rolls back on render, save, or cancellation failure")
+    func testApplyToUnifiedDisplaysLockScreenSuppressionAndRollback() async throws {
+        let displays = [
+            makeDisplay(id: "1", cgID: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true),
+            makeDisplay(id: "2", cgID: 2, frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080)),
+            makeDisplay(id: "3", cgID: 3, frame: CGRect(x: 3360, y: 0, width: 1920, height: 1080))
+        ]
+        let harness = try makeHarness(displays: displays)
+        defer { harness.cleanup() }
+
+        let lockItem = try await importVideo(named: "unified_lock", into: harness)
+        let videoA = try await importVideo(named: "unified_base_a", into: harness)
+        let videoB = try await importVideo(named: "unified_pin_b", into: harness)
+        let validImage = try await importImage(named: "unified_valid_img", into: harness)
+        let validImage2 = try await importImage(named: "unified_valid_img2", into: harness)
+
+        _ = try await harness.stateStore.update { state in
+            state.globalDesktopWallpaperID = videoA.id
+            state.perMonitorOverrides = ["2": videoB.id]
+        }
+        await harness.engine.startAndRestore()
+
+        let surface1 = try #require(harness.createdSurfaces.latestByDisplay["1"])
+        let surface2 = try #require(harness.createdSurfaces.latestByDisplay["2"])
+        let surface3 = try #require(harness.createdSurfaces.latestByDisplay["3"])
+
+        // Lock Screen override suppresses static sync while updating unpinned displays.
+        _ = try await harness.lockScreenBridge.applyLockScreen(wallpaper: lockItem)
+        harness.desktopApplier.reset()
+
+        try await harness.engine.applyToUnifiedDisplays(validImage)
+        #expect(surface1.currentContent == .staticImage(URL(fileURLWithPath: validImage.filePath)))
+        #expect(surface2.currentContent == .video(URL(fileURLWithPath: videoB.filePath)))
+        #expect(surface3.currentContent == .staticImage(URL(fileURLWithPath: validImage.filePath)))
+        #expect(harness.desktopApplier.calls().isEmpty)
+
+        try await harness.lockScreenBridge.clearLockScreenOverride()
+
+        // Validation errors reject offline/missing items cleanly.
+        var offlineItem = validImage2
+        offlineItem.availability = .offlineMissing
+        await #expect(throws: WallpaperEngineError.wallpaperOffline(offlineItem.id)) {
+            try await harness.engine.applyToUnifiedDisplays(offlineItem)
+        }
+
+        let missingPath = harness.baseURL.appendingPathComponent("missing_unified.png").path
+        var missingItem = validImage2
+        missingItem.filePath = missingPath
+        await #expect(throws: WallpaperEngineError.sourceFileMissing(missingPath)) {
+            try await harness.engine.applyToUnifiedDisplays(missingItem)
+        }
+
+        // Render failure on display "3" rolls back display "1" to validImage while keeping pinned display "2" intact.
+        surface3.stubbedStaticImageError = WallpaperEngineError.staticFrameUnavailable(validImage2.id)
+        await #expect(throws: WallpaperEngineError.staticFrameUnavailable(validImage2.id)) {
+            try await harness.engine.applyToUnifiedDisplays(validImage2)
+        }
+        surface3.stubbedStaticImageError = nil
+
+        #expect(surface1.currentContent == .staticImage(URL(fileURLWithPath: validImage.filePath)))
+        #expect(surface2.currentContent == .video(URL(fileURLWithPath: videoB.filePath)))
+        #expect(surface3.currentContent == .staticImage(URL(fileURLWithPath: validImage.filePath)))
+        #expect(harness.engine.activeAssignments == ["1": validImage.id, "2": videoB.id, "3": validImage.id])
+        let stateAfterRenderFail = await harness.stateStore.currentState()
+        #expect(stateAfterRenderFail.globalDesktopWallpaperID == validImage.id)
+        #expect(stateAfterRenderFail.perMonitorOverrides == ["2": videoB.id])
+
+        // Persistence failure rolls back both unpinned displays and leaves state.json untouched.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: harness.paths.appSupportDirectory.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: harness.paths.appSupportDirectory.path)
+        }
+
+        await #expect(throws: (any Error).self) {
+            try await harness.engine.applyToUnifiedDisplays(validImage2)
+        }
+
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: harness.paths.appSupportDirectory.path)
+
+        #expect(surface1.currentContent == .staticImage(URL(fileURLWithPath: validImage.filePath)))
+        #expect(surface2.currentContent == .video(URL(fileURLWithPath: videoB.filePath)))
+        #expect(surface3.currentContent == .staticImage(URL(fileURLWithPath: validImage.filePath)))
+        #expect(harness.engine.activeAssignments == ["1": validImage.id, "2": videoB.id, "3": validImage.id])
+        let stateAfterSaveFail = await AppStateStore(paths: harness.paths, persistence: harness.persistence).load()
+        #expect(stateAfterSaveFail.globalDesktopWallpaperID == validImage.id)
+        #expect(stateAfterSaveFail.perMonitorOverrides == ["2": videoB.id])
+
+        // Mid-flight cancellation during resolveFallbackURL propagates CancellationError and preserves state.
+        let trigger = EngineCancellationTrigger()
+        let cancelTempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WallspaceUnifiedCancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: cancelTempURL) }
+        let tempPaths = StoragePaths.temporary(baseURL: cancelTempURL)
+        try tempPaths.ensureDirectoriesExist()
+        let cancellingProvider = HookedStaticFrameProvider(
+            fallback: ThumbnailGenerator(paths: tempPaths),
+            errorToThrow: MediaPipelineError.thumbnailGenerationFailed(cancelTempURL.appendingPathComponent("cancelled.mp4"))
+        ) { _ in
+            trigger.cancel()
+        }
+        let cancelHarness = try makeHarness(displays: displays, staticFrameProvider: cancellingProvider)
+        defer { cancelHarness.cleanup() }
+
+        let cancelBaseImage = try await importImage(named: "cancel_base_img", into: cancelHarness)
+        let cancelPinImage = try await importImage(named: "cancel_pin_img", into: cancelHarness)
+        let cancelTargetVideo = try await importVideo(named: "cancel_target_video", into: cancelHarness)
+
+        _ = try await cancelHarness.stateStore.update { state in
+            state.globalDesktopWallpaperID = cancelBaseImage.id
+            state.perMonitorOverrides = ["2": cancelPinImage.id]
+        }
+        await cancelHarness.engine.startAndRestore()
+
+        let cancelGate = AsyncStream<Void>.makeStream()
+        let cancelTask = Task {
+            for await _ in cancelGate.stream { break }
+            try await cancelHarness.engine.applyToUnifiedDisplays(cancelTargetVideo)
+        }
+        trigger.bind { cancelTask.cancel() }
+        cancelGate.continuation.finish()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelTask.value
+        }
+
+        let stateAfterCancel = await AppStateStore(paths: cancelHarness.paths, persistence: cancelHarness.persistence).load()
+        #expect(stateAfterCancel.globalDesktopWallpaperID == cancelBaseImage.id)
+        #expect(stateAfterCancel.perMonitorOverrides == ["2": cancelPinImage.id])
+        #expect(cancelHarness.engine.activeAssignments == [
+            "1": cancelBaseImage.id,
+            "2": cancelPinImage.id,
+            "3": cancelBaseImage.id
+        ])
+    }
 }
