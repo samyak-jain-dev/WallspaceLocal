@@ -1,20 +1,101 @@
 import SwiftUI
 import WallspaceCore
-import WallspaceEngine
+
+@MainActor
+private enum LiveAppRuntime {
+    static let sharedViewModel: AppViewModel = AppViewModel.makeLive()
+}
 
 @main
 struct WallspaceAppMain: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    private var viewModel: AppViewModel {
+        LiveAppRuntime.sharedViewModel
+    }
+
     var body: some Scene {
-        WindowGroup(WallspaceCoreInfo.appName) {
-            VStack(spacing: 12) {
-                Text(WallspaceCoreInfo.appName)
-                    .font(.title2.bold())
-                Text("Engine v\(WallspaceEngineInfo.engineVersion)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+        WindowGroup(WallspaceCoreInfo.appName, id: "main") {
+            RootShellView(
+                viewModel: viewModel,
+                onImportRequested: {
+                    Task {
+                        await ImportPanelCoordinator.presentImportFilesPanel(using: viewModel)
+                    }
+                }
+            )
+            .frame(minWidth: 900, minHeight: 620)
+            .preferredColorScheme(.dark)
+            .onAppear {
+                appDelegate.openMainWindowHandler = {
+                    openWindow(id: "main")
+                }
+                appDelegate.attach(viewModel: viewModel)
             }
-            .padding(32)
-            .frame(minWidth: 360, minHeight: 220)
         }
+        .handlesExternalEvents(matching: Set(["main"]))
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1240, height: 820)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                ImportCommandButton(viewModel: viewModel)
+            }
+
+            CommandMenu("Navigate") {
+                Button("Search Wallpapers...") {
+                    if viewModel.isSearchOverlayPresented {
+                        viewModel.closeSearchOverlay()
+                    } else {
+                        viewModel.openSearchOverlay()
+                    }
+                }
+                .keyboardShortcut("k", modifiers: [.command])
+
+                Divider()
+
+                Button("Home") {
+                    selectTab(.home)
+                }
+                .keyboardShortcut("1", modifiers: [.command])
+
+                Button("Explore") {
+                    selectTab(.explore)
+                }
+                .keyboardShortcut("2", modifiers: [.command])
+
+                Button("Popular") {
+                    selectTab(.popular)
+                }
+                .keyboardShortcut("3", modifiers: [.command])
+
+                Button("Custom") {
+                    selectTab(.custom)
+                }
+                .keyboardShortcut("4", modifiers: [.command])
+            }
+        }
+    }
+
+    @MainActor
+    private func selectTab(_ tab: WallspaceTab) {
+        viewModel.closeSearchOverlay()
+        viewModel.closeFullscreen()
+        viewModel.selectedTab = tab
+    }
+}
+
+private struct ImportCommandButton: View {
+    let viewModel: AppViewModel
+
+    var body: some View {
+        Button("Import Wallpapers...") {
+            viewModel.closeSearchOverlay()
+            Task {
+                await ImportPanelCoordinator.presentImportFilesPanel(using: viewModel)
+            }
+        }
+        .keyboardShortcut("i", modifiers: [.command])
+        .disabled(viewModel.loadingState != .ready)
     }
 }

@@ -39,6 +39,11 @@ let package = Package(
             name: "WallspaceEngineTests",
             dependencies: ["WallspaceEngine", "WallspaceCore"],
             swiftSettings: testSwiftSettings
+        ),
+        .testTarget(
+            name: "WallspaceAppTests",
+            dependencies: ["WallspaceApp", "WallspaceCore", "WallspaceEngine"],
+            swiftSettings: testSwiftSettings
         )
     ]
 )
