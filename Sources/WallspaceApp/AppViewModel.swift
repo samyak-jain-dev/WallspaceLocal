@@ -2329,7 +2329,7 @@ final class AppViewModel {
     }
 
     fileprivate func handleAutoPauseState(_ snapshot: AutoPauseStateSnapshot, expectedEpoch: UInt64) async {
-        guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
+        guard lifecycleEpoch == expectedEpoch else { return }
 
         engine.setPaused(snapshot.isEffectivelyPausedAll, forDisplay: nil)
         let allTrackedDisplays = lastFullscreenPausedDisplays.union(snapshot.fullscreenAutoPausedDisplays)
@@ -2338,12 +2338,10 @@ final class AppViewModel {
         }
         lastFullscreenPausedDisplays = snapshot.fullscreenAutoPausedDisplays
 
-        autoPauseSettings = snapshot.settings
-        autoPauseSnapshot = snapshot
-        onMenuBarStateChanged?()
-
         let arbiterSnapshot = await automationArbiter.setAutoPausePausedPlaylists(snapshot.shouldPausePlaylists)
         guard lifecycleEpoch == expectedEpoch else { return }
+        autoPauseSettings = snapshot.settings
+        autoPauseSnapshot = snapshot
         activePlaylistSlots = arbiterSnapshot.activeSlots
         onMenuBarStateChanged?()
     }

@@ -2242,6 +2242,7 @@ struct AppViewModelTests {
         harness.fullscreenMonitor.emit(["1"])
         let pausedDisplay1 = await waitUntil {
             vm.autoPauseSnapshot.fullscreenAutoPausedDisplays == ["1"]
+                && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false
         }
         #expect(pausedDisplay1)
         #expect(vm.autoPauseSnapshot.isDisplayPaused("1"))
@@ -2277,6 +2278,7 @@ struct AppViewModelTests {
         harness.fullscreenMonitor.emit([])
         let clearedFullscreen = await waitUntil {
             vm.autoPauseSnapshot.fullscreenAutoPausedDisplays.isEmpty
+                && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false
         }
         #expect(clearedFullscreen)
         #expect(!harness.engine.isDisplayEffectivelyPaused("1"))
@@ -2290,6 +2292,7 @@ struct AppViewModelTests {
         harness.powerMonitor.emit(PowerStatusSnapshot(isLowPowerModeEnabled: true, isOnBattery: true, batteryPercent: 15))
         let powerPaused = await waitUntil {
             vm.autoPauseSnapshot.powerAutoPausedAll
+                && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == true
         }
         #expect(powerPaused)
         #expect(vm.isEffectivelyPausedAll)
@@ -2305,6 +2308,7 @@ struct AppViewModelTests {
         harness.powerMonitor.emit(.acDesktop)
         let powerCleared = await waitUntil {
             !vm.autoPauseSnapshot.powerAutoPausedAll
+                && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false
         }
         #expect(powerCleared)
         #expect(!vm.isEffectivelyPausedAll)
