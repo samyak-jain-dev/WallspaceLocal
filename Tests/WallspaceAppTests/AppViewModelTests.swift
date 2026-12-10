@@ -1201,7 +1201,7 @@ struct AppViewModelTests {
         let applyAURL = try #require(URL(string: "wallspace-local://apply/\(seededA.id.uuidString)"))
         let applyBURL = try #require(URL(string: "wallspace-local://apply/\(seededB.id.uuidString)"))
 
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(enableLiveStatusItem: false)
         delegate.application(NSApplication.shared, open: [openAURL])
         #expect(delegate.pendingOpenURLCount == 1)
         #expect(!delegate.hasActiveDeepLinkTask)
@@ -2615,5 +2615,308 @@ struct AppViewModelTests {
         #expect(vm.activeToast?.kind == .info)
 
         await vm.shutdownAndWait()
+    }
+
+    @Test("MenuBarController builds menu, submenus, stats, thumbnail preview, and playlist controls cleanly")
+    func testMenuBarControllerBuildsMenuSubmenusStatsAndControlsCleanly() async throws {
+        let harness = try makePR5Harness(enableSystemMonitors: false)
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let vm = harness.viewModel
+        let seededCache = harness.paths.thumbnailsDirectory.appendingPathComponent("menu_stat_seed.jpg", isDirectory: false)
+        try Data(repeating: 0x3A, count: 4096).write(to: seededCache)
+
+        var openMainCount = 0
+        var openSettingsCount = 0
+        var quitCount = 0
+
+        let controller = MenuBarController(
+            viewModel: vm,
+            enableLiveStatusItem: false,
+            onOpenMainWindow: { openMainCount += 1 },
+            onOpenSettings: { openSettingsCount += 1 },
+            onQuit: { quitCount += 1 }
+        )
+        defer { controller.stop() }
+
+        controller.start()
+        #expect(!controller.isStatusItemVisible)
+        #expect(controller.thumbnailView.isShowingEmptyFallback)
+        #expect(!controller.controlsRowView.previousButton.isEnabled)
+        #expect(!controller.controlsRowView.nextButton.isEnabled)
+        #expect(!controller.controlsRowView.shuffleButton.isEnabled)
+        let emptyRecents = try #require(controller.menu.item(withTitle: "Recents")?.submenu)
+        #expect(emptyRecents.item(withTitle: "No Recent Wallpapers")?.isEnabled == false)
+        let emptyPlaylists = try #require(controller.menu.item(withTitle: "Playlists")?.submenu)
+        #expect(emptyPlaylists.item(withTitle: "No Playlists Yet")?.isEnabled == false)
+
+        await vm.bootstrap()
+        let videos = vm.availableItems.filter { $0.mediaKind == .video }
+        #expect(videos.count >= 2)
+        let video1 = videos[0]
+        let video2 = videos[1]
+
+        await vm.apply(video1, target: .allDisplays)
+        await vm.apply(video2, target: .allDisplays)
+
+        let activePlaylist = try #require(await vm.createPlaylist(
+            name: "Menu Focus Mix",
+            wallpaperIDs: [video1.id, video2.id],
+            rotationInterval: .fifteenMinutes,
+            isShuffleEnabled: false
+        ))
+        let idlePlaylist = try #require(await vm.createPlaylist(
+            name: "Evening Calm",
+            wallpaperIDs: [video2.id],
+            rotationInterval: .thirtyMinutes,
+            isShuffleEnabled: false
+        ))
+        await vm.activatePlaylist(activePlaylist.id, for: .combined)
+
+        controller.menuWillOpen(controller.menu)
+        await controller.waitForPendingActions()
+
+        let loadedThumb = await waitUntil {
+            controller.thumbnailView.hasLoadedArtwork
+        }
+        #expect(loadedThumb)
+
+        controller.thumbnailView.layoutSubtreeIfNeeded()
+        controller.controlsRowView.layoutSubtreeIfNeeded()
+        #expect(controller.thumbnailView.bounds.size == CGSize(width: 268, height: 156))
+        #expect(controller.controlsRowView.bounds.size == CGSize(width: 268, height: 48))
+
+        #expect(!controller.thumbnailView.isShowingEmptyFallback)
+        #expect(controller.thumbnailView.displayedTitleText == video1.title)
+        #expect(controller.thumbnailView.displayedMetadataText.contains(video1.category))
+        #expect(controller.thumbnailView.displayedMetadataText.contains("Live"))
+        #expect(controller.thumbnailView.displayedStatusText == "Playing")
+
+        let controls = controller.controlsRowView
+        let controlButtons = [
+            controls.reapplyButton,
+            controls.previousButton,
+            controls.playPauseButton,
+            controls.nextButton,
+            controls.shuffleButton
+        ]
+        for button in controlButtons {
+            #expect(!(button.accessibilityLabel() ?? "").isEmpty)
+            #expect(!(button.toolTip ?? "").isEmpty)
+        }
+        #expect(controls.reapplyButton.isEnabled)
+        #expect(controls.previousButton.isEnabled)
+        #expect(controls.playPauseButton.isEnabled)
+        #expect(controls.nextButton.isEnabled)
+        #expect(controls.shuffleButton.isEnabled)
+        #expect(!controls.shuffleButton.isToggledOn)
+
+        let recentsItem = try #require(controller.menu.item(withTitle: "Recents"))
+        let recentsSubmenu = try #require(recentsItem.submenu)
+        #expect(recentsSubmenu.items.contains { $0.title == video1.title })
+        #expect(recentsSubmenu.items.contains { $0.title == video2.title })
+
+        let playlistsItem = try #require(controller.menu.item(withTitle: "Playlists"))
+        let playlistsSubmenu = try #require(playlistsItem.submenu)
+        let activePlaylistMenuItem = try #require(
+            playlistsSubmenu.items.first { $0.title.contains(activePlaylist.name) }
+        )
+        #expect(activePlaylistMenuItem.title.contains("Combined"))
+        #expect(activePlaylistMenuItem.state == .on)
+
+        let idlePlaylistMenuItem = try #require(
+            playlistsSubmenu.items.first { $0.title == idlePlaylist.name }
+        )
+        #expect(idlePlaylistMenuItem.state == .off)
+
+        let managePlaylistsItem = try #require(playlistsSubmenu.item(withTitle: "Manage Playlists..."))
+        _ = managePlaylistsItem.target?.perform(managePlaylistsItem.action, with: managePlaylistsItem)
+        #expect(vm.selectedTab == .playlists)
+        #expect(openMainCount == 1)
+
+        let speedItem = try #require(controller.menu.item(withTitle: "Playback Speed"))
+        let speedSubmenu = try #require(speedItem.submenu)
+        #expect(speedSubmenu.items.count == PlaybackSpeed.allCases.count)
+        #expect(speedSubmenu.item(withTitle: PlaybackSpeed.normal.label)?.state == .on)
+
+        let fastSpeedItem = try #require(speedSubmenu.item(withTitle: PlaybackSpeed.onePointFive.label))
+        _ = fastSpeedItem.target?.perform(fastSpeedItem.action, with: fastSpeedItem)
+        await controller.waitForPendingActions()
+        #expect(vm.playbackSpeed == .onePointFive)
+
+        let disabledInfoTitles = controller.menu.items.filter { !$0.isEnabled && !$0.isSeparatorItem }.map(\.title)
+        #expect(disabledInfoTitles.contains { $0.hasPrefix("CPU: ") && $0.hasSuffix("%") })
+        #expect(disabledInfoTitles.contains { $0.hasPrefix("Memory: ") && $0.hasSuffix(" MB") })
+        #expect(disabledInfoTitles.contains { $0.hasPrefix("Disk Cache: ") })
+
+        let expectedDiskCacheTitle = "Disk Cache: \(WallspaceTheme.formatFileSize(vm.systemStats.cacheBytes))"
+        #expect(disabledInfoTitles.contains(expectedDiskCacheTitle))
+
+        controls.playPauseButton.performClick(nil)
+        await controller.waitForPendingActions()
+        controller.syncVisibility()
+        #expect(vm.isUserPausedAll)
+        #expect(controller.thumbnailView.displayedStatusText == "Paused by user")
+        #expect(controls.playPauseButton.accessibilityLabel() == "Resume Wallpaper Playback")
+
+        controls.shuffleButton.performClick(nil)
+        await controller.waitForPendingActions()
+        controller.syncVisibility()
+        #expect(vm.primaryActivePlaylist?.isShuffleEnabled == true)
+        #expect(controls.shuffleButton.isToggledOn)
+
+        controls.nextButton.performClick(nil)
+        await controller.waitForPendingActions()
+        controller.syncVisibility()
+        #expect(vm.activeAssignments["1"] == video2.id)
+        #expect(controller.thumbnailView.displayedTitleText == video2.title)
+
+        controller.thumbnailView.performActivation()
+        #expect(openMainCount == 2)
+        #expect(vm.fullscreenItemID == video2.id)
+
+        let loginMenuItem = try #require(controller.menu.item(withTitle: "Start on Login"))
+        #expect(loginMenuItem.state == .off)
+        _ = loginMenuItem.target?.perform(loginMenuItem.action, with: loginMenuItem)
+        await controller.waitForPendingActions()
+        controller.syncVisibility()
+        #expect(vm.loginItemStatus.isEnabled)
+        #expect(controller.menu.item(withTitle: "Start on Login")?.state == .on)
+
+        let clearCacheItem = try #require(controller.menu.item(withTitle: "Clear Cache"))
+        _ = clearCacheItem.target?.perform(clearCacheItem.action, with: clearCacheItem)
+        await controller.waitForPendingActions()
+        #expect(vm.systemStats.cacheBytes == 0)
+
+        let openItem = try #require(controller.menu.item(withTitle: "Open WallspaceLocal"))
+        _ = openItem.target?.perform(openItem.action, with: openItem)
+        #expect(openMainCount == 3)
+
+        let settingsItem = try #require(controller.menu.item(withTitle: "Settings..."))
+        #expect(settingsItem.keyEquivalent == ",")
+        _ = settingsItem.target?.perform(settingsItem.action, with: settingsItem)
+        #expect(openSettingsCount == 1)
+
+        let quitItem = try #require(controller.menu.item(withTitle: "Quit WallspaceLocal"))
+        #expect(quitItem.keyEquivalent == "q")
+        _ = quitItem.target?.perform(quitItem.action, with: quitItem)
+        #expect(quitCount == 1)
+
+        controller.menuDidClose(controller.menu)
+        #expect(!controller.thumbnailView.hasPendingLoad)
+
+        await vm.shutdownAndWait()
+        controller.rebuildMenu()
+        #expect(!controller.controlsRowView.previousButton.isEnabled)
+        #expect(!controller.controlsRowView.nextButton.isEnabled)
+        #expect(!controller.controlsRowView.shuffleButton.isEnabled)
+
+        controller.stop()
+        #expect(!controller.isStatusItemVisible)
+        #expect(controller.menu.delegate == nil)
+        #expect(controller.menu.items.isEmpty)
+    }
+
+    @Test("AppDelegate keepRunningInMenuBar policy, settings reveal, and applicationWillTerminate teardown")
+    func testAppDelegateKeepRunningInMenuBarPolicyAndTeardown() async throws {
+        let harness = try makePR5Harness(enableSystemMonitors: false)
+        let vm = harness.viewModel
+
+        var terminateCount = 0
+        var openMainCount = 0
+        var openSettingsCount = 0
+
+        let delegate = AppDelegate(
+            enableLiveStatusItem: false,
+            terminateHandler: { terminateCount += 1 }
+        )
+        delegate.openMainWindowHandler = { openMainCount += 1 }
+        delegate.openSettingsWindowHandler = { openSettingsCount += 1 }
+
+        let browserWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        browserWindow.title = WallspaceCoreInfo.appName
+        browserWindow.isReleasedWhenClosed = false
+
+        let settingsWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        settingsWindow.title = "Settings"
+        settingsWindow.identifier = NSUserInterfaceItemIdentifier("settings")
+        settingsWindow.isReleasedWhenClosed = false
+
+        defer {
+            browserWindow.orderOut(nil)
+            browserWindow.close()
+            settingsWindow.orderOut(nil)
+            settingsWindow.close()
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            vm.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await vm.bootstrap()
+        delegate.attach(viewModel: vm)
+
+        let controller = try #require(delegate.menuBarController)
+        #expect(!controller.isStatusItemVisible)
+        #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(NSApplication.shared))
+        #expect(vm.keepRunningInMenuBar)
+
+        delegate.revealOrOpenSettingsWindow()
+        #expect(openSettingsCount == 1)
+
+        // Closing browser window when keepRunningInMenuBar == true keeps the app alive.
+        browserWindow.orderBack(nil)
+        #expect(browserWindow.isVisible)
+        browserWindow.close()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(terminateCount == 0)
+        #expect(vm.isBootstrapped)
+        #expect(delegate.menuBarController != nil)
+
+        // Disabling keepRunningInMenuBar while browser and Settings are open waits until all close.
+        await vm.setKeepRunningInMenuBar(false)
+        #expect(!vm.keepRunningInMenuBar)
+
+        browserWindow.orderBack(nil)
+        settingsWindow.orderBack(nil)
+        delegate.revealOrOpenSettingsWindow()
+        #expect(openSettingsCount == 1)
+
+        browserWindow.close()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(terminateCount == 0)
+
+        settingsWindow.close()
+        let didTerminateOnLastWindowClose = await waitUntil {
+            terminateCount == 1
+        }
+        #expect(didTerminateOnLastWindowClose)
+
+        // Verify Quit callback routes cleanly through terminateHandler and Open routes cleanly.
+        let openMenuItem = try #require(controller.menu.item(withTitle: "Open WallspaceLocal"))
+        _ = openMenuItem.target?.perform(openMenuItem.action, with: openMenuItem)
+        #expect(openMainCount == 1)
+
+        let quitMenuItem = try #require(controller.menu.item(withTitle: "Quit WallspaceLocal"))
+        _ = quitMenuItem.target?.perform(quitMenuItem.action, with: quitMenuItem)
+        #expect(terminateCount == 2)
+
+        delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        #expect(delegate.menuBarController == nil)
+        #expect(vm.onMenuBarStateChanged == nil)
+        #expect(!vm.isBootstrapped)
+        #expect(vm.loadingState == .idle)
     }
 }
