@@ -128,11 +128,24 @@ struct WallpaperPickerSheet: View {
 
             Spacer(minLength: 8)
 
-            Button("Cancel") {
+            Button {
                 dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(WallspaceTheme.textSecondary)
+                    .padding(6)
+                    .background(WallspaceTheme.surfaceElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: WallspaceTheme.badgeRadius, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: WallspaceTheme.badgeRadius, style: .continuous)
+                            .strokeBorder(WallspaceTheme.subtleBorder, lineWidth: 1)
+                    }
             }
-            .buttonStyle(SecondaryActionButtonStyle())
-            .keyboardShortcut(.cancelAction)
+            .buttonStyle(.plain)
+            .pointingHandCursor()
+            .accessibilityLabel("Close Picker")
+            .help("Close")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
@@ -321,6 +334,7 @@ struct WallpaperPickerSheet: View {
                     dismiss()
                 }
                 .buttonStyle(SecondaryActionButtonStyle())
+                .keyboardShortcut(.cancelAction)
 
                 Button {
                     onConfirm(orderedSelectedIDs)
@@ -343,6 +357,7 @@ struct WallpaperPickerSheet: View {
                     dismiss()
                 }
                 .buttonStyle(SecondaryActionButtonStyle())
+                .keyboardShortcut(.cancelAction)
             }
         }
         .padding(.horizontal, 20)
@@ -497,26 +512,18 @@ struct CachedWallpaperThumbnailView: View {
     }
 
     var body: some View {
-        ZStack {
-            WallspaceTheme.canvas
-
-            if let thumbnailImage, loadedThumbnailKey == thumbnailTaskKey {
-                if let fixedSize {
-                    Image(nsImage: thumbnailImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: fixedSize.width, height: fixedSize.height)
-                        .clipped()
-                } else {
-                    Image(nsImage: thumbnailImage)
-                        .resizable()
-                        .scaledToFill()
-                }
+        Group {
+            if let fixedSize {
+                thumbnailLayer
+                    .frame(width: fixedSize.width, height: fixedSize.height)
+                    .clipped()
             } else {
-                Image(systemName: placeholderSymbol)
-                    .font(placeholderFont)
-                    .foregroundStyle(WallspaceTheme.textMuted)
-                    .accessibilityHidden(true)
+                Color.clear
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .overlay {
+                        thumbnailLayer
+                    }
+                    .clipped()
             }
         }
         .task(id: thumbnailTaskKey) {
@@ -556,6 +563,23 @@ struct CachedWallpaperThumbnailView: View {
         }
     }
 
+    private var thumbnailLayer: some View {
+        ZStack {
+            WallspaceTheme.canvas
+
+            if let thumbnailImage, loadedThumbnailKey == thumbnailTaskKey {
+                Image(nsImage: thumbnailImage)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: placeholderSymbol)
+                    .font(placeholderFont)
+                    .foregroundStyle(WallspaceTheme.textMuted)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
     private var placeholderSymbol: String {
         guard let item else { return emptyPlaceholderSymbol }
         return item.mediaKind == .video ? "film" : "photo"
@@ -588,8 +612,6 @@ private struct PickerWallpaperTile: View {
                         emptyPlaceholderSymbol: "photo",
                         placeholderFont: .title3
                     )
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    .clipped()
 
                     HStack(spacing: 4) {
                         tileBadge(

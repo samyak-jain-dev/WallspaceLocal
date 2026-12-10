@@ -585,7 +585,7 @@ final class AppViewModel {
             guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
 
             updateFolderWatcher()
-            await syncFromStores()
+            await syncFromStores(expectedEpoch: expectedEpoch)
             guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
 
             isBootstrapped = true
@@ -614,6 +614,7 @@ final class AppViewModel {
     }
 
     func apply(_ item: WallpaperItem, target: ApplyTarget? = nil) async {
+        let expectedEpoch = lifecycleEpoch
         let effectiveTarget = target ?? selectedApplyTarget
         do {
             guard item.availability == .available else {
@@ -621,74 +622,101 @@ final class AppViewModel {
             }
 
             let snapshot: AutomationStatusSnapshot
+            let toastMessage: String
             switch effectiveTarget {
             case .allDisplays:
                 try await engine.applyToAllDisplays(item)
+                guard lifecycleEpoch == expectedEpoch else { return }
                 try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
+                guard lifecycleEpoch == expectedEpoch else { return }
                 snapshot = await automationArbiter.handleManualApplyToAllDisplays()
-                showToast(kind: .success, message: "Applied \"\(item.title)\" to all displays.")
+                toastMessage = "Applied \"\(item.title)\" to all displays."
 
             case .display(let displayID):
                 try await engine.apply(item, toDisplay: displayID)
+                guard lifecycleEpoch == expectedEpoch else { return }
                 try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
+                guard lifecycleEpoch == expectedEpoch else { return }
                 snapshot = await automationArbiter.handleManualApplyToSingleDisplay(displayID: displayID)
                 let displayName = displays.first(where: { $0.displayID == displayID })?.localizedName
                     ?? "Display \(displayID)"
-                showToast(kind: .success, message: "Applied \"\(item.title)\" to \(displayName).")
+                toastMessage = "Applied \"\(item.title)\" to \(displayName)."
 
             case .lockScreen:
                 _ = try await lockScreenBridge.applyLockScreen(wallpaper: item)
+                guard lifecycleEpoch == expectedEpoch else { return }
                 try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
+                guard lifecycleEpoch == expectedEpoch else { return }
                 snapshot = await automationArbiter.handleManualApplyToLockScreen()
-                showToast(kind: .success, message: "Applied \"\(item.title)\" to Lock Screen.")
+                toastMessage = "Applied \"\(item.title)\" to Lock Screen."
             }
 
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(kind: .success, message: toastMessage)
             refreshDisplays()
-            await syncFromStores(preloadedSnapshot: snapshot)
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             refreshDisplays()
             await logger.log(.error, category: "AppViewModel", "Apply failed for \(item.id.uuidString): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not apply \"\(item.title)\": \(error.localizedDescription)")
         }
     }
 
     func clearLockScreenOverride() async {
+        let expectedEpoch = lifecycleEpoch
         do {
             try await lockScreenBridge.clearLockScreenOverride()
+            guard lifecycleEpoch == expectedEpoch else { return }
             await engine.reapplyAll()
-            await syncFromStores()
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await syncFromStores(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .info, message: "Cleared Lock Screen wallpaper override.")
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Failed to clear lock screen override: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not clear Lock Screen override: \(error.localizedDescription)")
         }
     }
 
     func setPlaybackSpeed(_ speed: PlaybackSpeed) async {
+        let expectedEpoch = lifecycleEpoch
         do {
             try await engine.setPlaybackSpeed(speed)
+            guard lifecycleEpoch == expectedEpoch else { return }
             playbackSpeed = speed
             showToast(kind: .info, message: "Playback speed set to \(speed.label).")
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Failed to set playback speed: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not change playback speed: \(error.localizedDescription)")
         }
     }
 
     func toggleLike(_ item: WallpaperItem) async {
+        let expectedEpoch = lifecycleEpoch
         do {
             _ = try await collections.toggleLike(wallpaperID: item.id, library: libraryStore)
-            items = await libraryStore.allItems()
+            guard lifecycleEpoch == expectedEpoch else { return }
+            let refreshedItems = await libraryStore.allItems()
+            guard lifecycleEpoch == expectedEpoch else { return }
+            items = refreshedItems
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Toggle like failed for \(item.id.uuidString): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not update favorite status: \(error.localizedDescription)")
         }
     }
@@ -698,6 +726,7 @@ final class AppViewModel {
     }
 
     func importFiles(_ urls: [URL], unreadableDropCount: Int = 0) async {
+        let expectedEpoch = lifecycleEpoch
         if urls.isEmpty {
             if unreadableDropCount > 0 {
                 let message = unreadableDropCount == 1
@@ -712,6 +741,7 @@ final class AppViewModel {
         var failedNames: [String] = []
 
         for url in urls {
+            guard lifecycleEpoch == expectedEpoch else { return }
             do {
                 _ = try await libraryStore.importCopy(from: url)
                 importedCount += 1
@@ -728,9 +758,14 @@ final class AppViewModel {
             }
         }
 
-        items = await libraryStore.allItems()
+        guard lifecycleEpoch == expectedEpoch else { return }
+        let refreshedItems = await libraryStore.allItems()
+        guard lifecycleEpoch == expectedEpoch else { return }
+        items = refreshedItems
         let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
-        await syncFromStores(preloadedSnapshot: snapshot)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+        guard lifecycleEpoch == expectedEpoch else { return }
 
         if importedCount > 0 && failedNames.isEmpty && unreadableDropCount == 0 {
             let label = importedCount == 1 ? "1 wallpaper" : "\(importedCount) wallpapers"
@@ -765,6 +800,7 @@ final class AppViewModel {
     }
 
     func addWatchedFolder(_ url: URL) async {
+        let expectedEpoch = lifecycleEpoch
         let canonical = MediaFileSupport.canonicalPath(for: url)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: canonical, isDirectory: &isDirectory),
@@ -783,11 +819,13 @@ final class AppViewModel {
                         state.watchedFolders.append(canonical)
                     }
                 }
+                guard lifecycleEpoch == expectedEpoch else { return }
                 watchedFolders = updated.watchedFolders
                 updateFolderWatcher()
             }
 
             await rescanWatchedFolders()
+            guard lifecycleEpoch == expectedEpoch else { return }
 
             let folderName = URL(fileURLWithPath: canonical).lastPathComponent
             if alreadyWatched {
@@ -798,12 +836,15 @@ final class AppViewModel {
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Failed to add watched folder \(canonical): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not watch folder: \(error.localizedDescription)")
         }
     }
 
     func removeWatchedFolder(_ path: String) async {
+        let expectedEpoch = lifecycleEpoch
         let canonical = MediaFileSupport.canonicalPath(for: URL(fileURLWithPath: path))
         do {
             let updated = try await stateStore.update { state in
@@ -811,19 +852,24 @@ final class AppViewModel {
                     $0 == path || MediaFileSupport.canonicalPath(for: URL(fileURLWithPath: $0)) == canonical
                 }
             }
+            guard lifecycleEpoch == expectedEpoch else { return }
             watchedFolders = updated.watchedFolders
             updateFolderWatcher()
             await rescanWatchedFolders()
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .info, message: "Removed watched folder.")
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Failed to remove watched folder \(canonical): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not remove watched folder: \(error.localizedDescription)")
         }
     }
 
     func rescanWatchedFolders() async {
+        let expectedEpoch = lifecycleEpoch
         guard !Task.isCancelled else { return }
 
         if isScanningWatchedFolders {
@@ -838,16 +884,16 @@ final class AppViewModel {
             needsFollowUpWatcherScan = false
             let roots = watchedFolders.map { URL(fileURLWithPath: $0, isDirectory: true) }
             _ = await libraryStore.scanWatchedFolders(roots)
-            guard !Task.isCancelled else { break }
-        } while !Task.isCancelled && needsFollowUpWatcherScan
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+        } while !Task.isCancelled && lifecycleEpoch == expectedEpoch && needsFollowUpWatcherScan
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
         let refreshedItems = await libraryStore.allItems()
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
         items = refreshedItems
         let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
-        guard !Task.isCancelled else { return }
-        await syncFromStores(preloadedSnapshot: snapshot)
+        guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+        await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
     }
 
     func updateMetadata(
@@ -858,6 +904,7 @@ final class AppViewModel {
         isExclusive: Bool,
         isLockscreenExclusive: Bool
     ) async -> Bool {
+        let expectedEpoch = lifecycleEpoch
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty else {
             showToast(kind: .warning, message: "Title cannot be empty.")
@@ -879,19 +926,25 @@ final class AppViewModel {
                 isExclusive: isExclusive,
                 isLockscreenExclusive: isLockscreenExclusive
             )
-            items = await libraryStore.allItems()
+            guard lifecycleEpoch == expectedEpoch else { return false }
+            let refreshedItems = await libraryStore.allItems()
+            guard lifecycleEpoch == expectedEpoch else { return false }
+            items = refreshedItems
             showToast(kind: .success, message: "Saved changes to \"\(trimmedTitle)\".")
             return true
         } catch is CancellationError {
             return false
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return false }
             await logger.log(.error, category: "AppViewModel", "Metadata update failed for \(id.uuidString): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .error, message: "Could not save metadata: \(error.localizedDescription)")
             return false
         }
     }
 
     func addCustomCategory(_ name: String) async -> Bool {
+        let expectedEpoch = lifecycleEpoch
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             showToast(kind: .warning, message: "Category name cannot be empty.")
@@ -907,24 +960,31 @@ final class AppViewModel {
 
         do {
             try await libraryStore.addCustomCategory(trimmed)
-            customCategories = await libraryStore.customCategories()
+            guard lifecycleEpoch == expectedEpoch else { return false }
+            let refreshedCategories = await libraryStore.customCategories()
+            guard lifecycleEpoch == expectedEpoch else { return false }
+            customCategories = refreshedCategories
             showToast(kind: .success, message: "Added category \"\(trimmed)\".")
             return true
         } catch is CancellationError {
             return false
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return false }
             await logger.log(.error, category: "AppViewModel", "Failed to add custom category \(trimmed): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .error, message: "Could not add category: \(error.localizedDescription)")
             return false
         }
     }
 
     func deleteWallpaper(_ item: WallpaperItem) async {
+        let expectedEpoch = lifecycleEpoch
         do {
             let wasActiveDesktop = activeAssignments.values.contains(item.id)
             let wasActiveLockScreen = activeLockScreenWallpaperID == item.id
 
             try await libraryStore.deleteItem(id: item.id)
+            guard lifecycleEpoch == expectedEpoch else { return }
 
             if fullscreenItemID == item.id {
                 fullscreenItemID = nil
@@ -940,16 +1000,21 @@ final class AppViewModel {
                     state.lockScreenWallpaperID = nil
                 }
             }
+            guard lifecycleEpoch == expectedEpoch else { return }
 
             if wasActiveLockScreen {
                 try? await lockScreenBridge.clearLockScreenOverride()
+                guard lifecycleEpoch == expectedEpoch else { return }
             }
             if wasActiveDesktop || wasActiveLockScreen {
                 await engine.reapplyAll()
+                guard lifecycleEpoch == expectedEpoch else { return }
             }
 
             let snapshot = try? await automationArbiter.handleWallpaperDeleted(item.id)
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
 
             switch item.sourceKind {
             case .watchedFolder:
@@ -963,7 +1028,9 @@ final class AppViewModel {
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Failed to delete wallpaper \(item.id.uuidString): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not delete \"\(item.title)\": \(error.localizedDescription)")
         }
     }
@@ -1098,6 +1165,7 @@ final class AppViewModel {
         rotationInterval: PlaylistRotationInterval = .thirtyMinutes,
         isShuffleEnabled: Bool = false
     ) async -> WallpaperPlaylist? {
+        let expectedEpoch = lifecycleEpoch
         do {
             let playlist = try await playlistsStore.createPlaylist(
                 name: name,
@@ -1105,58 +1173,77 @@ final class AppViewModel {
                 rotationInterval: rotationInterval,
                 isShuffleEnabled: isShuffleEnabled
             )
+            guard lifecycleEpoch == expectedEpoch else { return nil }
             selectedPlaylistID = playlist.id
             let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return nil }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return nil }
             showToast(kind: .success, message: "Created playlist \"\(playlist.name)\".")
             return playlist
         } catch PlaylistsStoreError.emptyName {
+            guard lifecycleEpoch == expectedEpoch else { return nil }
             showToast(kind: .warning, message: PlaylistsStoreError.emptyName.localizedDescription)
             return nil
         } catch is CancellationError {
             return nil
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return nil }
             await logger.log(.error, category: "AppViewModel", "Failed to create playlist: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return nil }
             showToast(kind: .error, message: "Could not create playlist: \(error.localizedDescription)")
             return nil
         }
     }
 
     func renamePlaylist(id: UUID, name: String) async -> Bool {
+        let expectedEpoch = lifecycleEpoch
         do {
             let updated = try await playlistsStore.renamePlaylist(id: id, name: name)
+            guard lifecycleEpoch == expectedEpoch else { return false }
             let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return false }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .success, message: "Renamed playlist to \"\(updated.name)\".")
             return true
         } catch PlaylistsStoreError.emptyName {
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .warning, message: PlaylistsStoreError.emptyName.localizedDescription)
             return false
         } catch is CancellationError {
             return false
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return false }
             await logger.log(.error, category: "AppViewModel", "Failed to rename playlist \(id.uuidString): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .error, message: "Could not rename playlist: \(error.localizedDescription)")
             return false
         }
     }
 
     func deletePlaylist(id: UUID) async -> Bool {
+        let expectedEpoch = lifecycleEpoch
         let deletedName = playlists.first(where: { $0.id == id })?.name
         do {
             _ = try await playlistsStore.deletePlaylist(id: id)
+            guard lifecycleEpoch == expectedEpoch else { return false }
             if selectedPlaylistID == id {
                 selectedPlaylistID = nil
             }
             let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return false }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return false }
             let displayName = deletedName.map { "\"\($0)\"" } ?? "playlist"
             showToast(kind: .info, message: "Deleted \(displayName).")
             return true
         } catch is CancellationError {
             return false
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return false }
             await logger.log(.error, category: "AppViewModel", "Failed to delete playlist \(id.uuidString): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .error, message: "Could not delete playlist: \(error.localizedDescription)")
             return false
         }
@@ -1177,6 +1264,7 @@ final class AppViewModel {
 
     func addWallpapers(_ wallpaperIDs: [UUID], toPlaylist playlistID: UUID) async {
         guard !wallpaperIDs.isEmpty else { return }
+        let expectedEpoch = lifecycleEpoch
         var addedCount = 0
         var playlistName = ""
         await performPlaylistMutation(actionName: "add wallpapers to playlist") {
@@ -1185,6 +1273,7 @@ final class AppViewModel {
             addedCount = max(0, updated.wallpaperIDs.count - beforeCount)
             playlistName = updated.name
         }
+        guard lifecycleEpoch == expectedEpoch else { return }
         if addedCount > 0 {
             let label = addedCount == 1 ? "1 wallpaper" : "\(addedCount) wallpapers"
             showToast(kind: .success, message: "Added \(label) to \"\(playlistName)\".")
@@ -1225,22 +1314,30 @@ final class AppViewModel {
         actionName: String,
         _ operation: () async throws -> Void
     ) async {
+        let expectedEpoch = lifecycleEpoch
         do {
             try await operation()
+            guard lifecycleEpoch == expectedEpoch else { return }
             let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Failed to \(actionName): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not \(actionName): \(error.localizedDescription)")
         }
     }
 
     func activatePlaylist(_ playlistID: UUID, for slot: PlaylistSlot) async {
+        let expectedEpoch = lifecycleEpoch
         do {
             let snapshot = try await automationArbiter.activatePlaylist(playlistID, for: slot)
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
             let playlistName = playlists.first(where: { $0.id == playlistID })?.name ?? "Playlist"
             let runtime = snapshot.activeSlots[slot]
             if let runtime, runtime.playableCount == 0 {
@@ -1254,46 +1351,63 @@ final class AppViewModel {
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Failed to activate playlist \(playlistID.uuidString): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not start playlist: \(error.localizedDescription)")
         }
     }
 
     func stopPlaylistSlot(_ slot: PlaylistSlot) async {
+        let expectedEpoch = lifecycleEpoch
         do {
             let snapshot = try await automationArbiter.stopPlaylistSlot(slot)
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .info, message: "Stopped \(slotLabel(for: slot)) playlist.")
         } catch is CancellationError {
             return
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Failed to stop playlist slot \(slot.rawValue): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(kind: .error, message: "Could not stop playlist: \(error.localizedDescription)")
         }
     }
 
     func stepNextPlaylist(slot: PlaylistSlot) async {
+        let expectedEpoch = lifecycleEpoch
         let snapshot = await automationArbiter.stepNextPlaylist(slot: slot)
-        await syncFromStores(preloadedSnapshot: snapshot)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
     }
 
     func stepPreviousPlaylist(slot: PlaylistSlot) async {
+        let expectedEpoch = lifecycleEpoch
         let snapshot = await automationArbiter.stepPreviousPlaylist(slot: slot)
-        await syncFromStores(preloadedSnapshot: snapshot)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
     }
 
     func resumeManualPlaylistPause(slot: PlaylistSlot) async {
+        let expectedEpoch = lifecycleEpoch
         let snapshot = await automationArbiter.resumeManualPlaylistPause(slot: slot)
-        await syncFromStores(preloadedSnapshot: snapshot)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+        guard lifecycleEpoch == expectedEpoch else { return }
         showToast(kind: .info, message: "Resumed \(slotLabel(for: slot)) playlist rotation.")
     }
 
     @discardableResult
     func updateDayNightConfig(_ config: DayNightConfig) async -> Bool {
+        let expectedEpoch = lifecycleEpoch
         let previousLightDark = lightDarkConfig
         do {
             let snapshot = try await automationArbiter.updateDayNightConfig(config)
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return false }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return false }
 
             if previousLightDark.isEnabled && snapshot.lightDarkConfig != previousLightDark {
                 if !snapshot.lightDarkConfig.isEnabled {
@@ -1310,12 +1424,15 @@ final class AppViewModel {
             }
             return true
         } catch DayNightScheduleError.invalidStartMinutes {
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .warning, message: "Day and Night start times must be different.")
             return false
         } catch is CancellationError {
             return false
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return false }
             await logger.log(.error, category: "AppViewModel", "Failed to update Day/Night schedule: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .error, message: "Could not update Day/Night schedule: \(error.localizedDescription)")
             return false
         }
@@ -1323,10 +1440,13 @@ final class AppViewModel {
 
     @discardableResult
     func updateLightDarkConfig(_ config: LightDarkConfig) async -> Bool {
+        let expectedEpoch = lifecycleEpoch
         let previousDayNight = dayNightConfig
         do {
             let snapshot = try await automationArbiter.updateLightDarkConfig(config)
-            await syncFromStores(preloadedSnapshot: snapshot)
+            guard lifecycleEpoch == expectedEpoch else { return false }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return false }
 
             if previousDayNight.isEnabled && snapshot.dayNightConfig != previousDayNight {
                 if !snapshot.dayNightConfig.isEnabled {
@@ -1345,14 +1465,18 @@ final class AppViewModel {
         } catch is CancellationError {
             return false
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return false }
             await logger.log(.error, category: "AppViewModel", "Failed to update Light/Dark switcher: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return false }
             showToast(kind: .error, message: "Could not update Light/Dark switcher: \(error.localizedDescription)")
             return false
         }
     }
 
     func assignWallpaperToDayNight(_ item: WallpaperItem, phase: DayNightPhase) async {
+        let expectedEpoch = lifecycleEpoch
         var nextConfig = await stateStore.currentState().dayNight
+        guard lifecycleEpoch == expectedEpoch else { return }
         switch phase {
         case .day:
             nextConfig.dayWallpaperID = item.id
@@ -1360,7 +1484,7 @@ final class AppViewModel {
             nextConfig.nightWallpaperID = item.id
         }
         let previousLightDark = lightDarkConfig
-        guard await updateDayNightConfig(nextConfig) else {
+        guard await updateDayNightConfig(nextConfig), lifecycleEpoch == expectedEpoch else {
             return
         }
         let phaseLabel = phase == .day ? "Day" : "Night"
@@ -1371,7 +1495,9 @@ final class AppViewModel {
     }
 
     func assignWallpaperToLightDark(_ item: WallpaperItem, mode: SystemAppearanceMode) async {
+        let expectedEpoch = lifecycleEpoch
         var nextConfig = await stateStore.currentState().lightDark
+        guard lifecycleEpoch == expectedEpoch else { return }
         switch mode {
         case .light:
             nextConfig.lightWallpaperID = item.id
@@ -1379,7 +1505,7 @@ final class AppViewModel {
             nextConfig.darkWallpaperID = item.id
         }
         let previousDayNight = dayNightConfig
-        guard await updateLightDarkConfig(nextConfig) else {
+        guard await updateLightDarkConfig(nextConfig), lifecycleEpoch == expectedEpoch else {
             return
         }
         let modeLabel = mode == .light ? "Light Mode" : "Dark Mode"
@@ -1396,7 +1522,7 @@ final class AppViewModel {
             guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
             try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
             guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
-            await syncFromStores()
+            await syncFromStores(expectedEpoch: expectedEpoch)
         } catch is CancellationError {
             return
         } catch {
@@ -1406,6 +1532,7 @@ final class AppViewModel {
                 category: "AppViewModel",
                 "Automated desktop apply failed for \(item.id.uuidString): \(error.localizedDescription)"
             )
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(
                 kind: .warning,
                 message: "Could not apply scheduled wallpaper \"\(item.title)\": \(error.localizedDescription)"
@@ -1420,7 +1547,7 @@ final class AppViewModel {
             guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
             try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
             guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
-            await syncFromStores()
+            await syncFromStores(expectedEpoch: expectedEpoch)
         } catch is CancellationError {
             return
         } catch {
@@ -1430,6 +1557,7 @@ final class AppViewModel {
                 category: "AppViewModel",
                 "Automated Lock Screen apply failed for \(item.id.uuidString): \(error.localizedDescription)"
             )
+            guard lifecycleEpoch == expectedEpoch else { return }
             showToast(
                 kind: .warning,
                 message: "Could not apply scheduled Lock Screen wallpaper \"\(item.title)\": \(error.localizedDescription)"
@@ -1480,8 +1608,13 @@ final class AppViewModel {
         }
     }
 
-    private func syncFromStores(preloadedSnapshot: AutomationStatusSnapshot? = nil) async {
-        let expectedEpoch = lifecycleEpoch
+    private func syncFromStores(
+        preloadedSnapshot: AutomationStatusSnapshot? = nil,
+        expectedEpoch: UInt64? = nil
+    ) async {
+        let targetEpoch = expectedEpoch ?? lifecycleEpoch
+        guard lifecycleEpoch == targetEpoch else { return }
+
         let loadedItems = await libraryStore.allItems()
         let loadedCustomCategories = await libraryStore.customCategories()
         let state = await stateStore.currentState()
@@ -1493,7 +1626,7 @@ final class AppViewModel {
         } else {
             snapshot = await automationArbiter.statusSnapshot()
         }
-        guard lifecycleEpoch == expectedEpoch else { return }
+        guard lifecycleEpoch == targetEpoch else { return }
 
         items = loadedItems
         customCategories = loadedCustomCategories
