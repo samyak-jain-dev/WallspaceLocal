@@ -126,6 +126,7 @@ public actor PlaylistPlaybackController {
         var isDesktopPausedByScheduler: Bool
         var isLockScreenPausedByScheduler: Bool
         var isPausedByAutoPause: Bool
+        var armedIntervalSeconds: TimeInterval
         var timerEpoch: UInt64
 
         var runtimeState: PlaylistSlotRuntimeState {
@@ -161,6 +162,7 @@ public actor PlaylistPlaybackController {
     private var lockScreenPausedByScheduler = false
     private var pausedByAutoPause = false
     private var lifecycleEpoch: UInt64 = 0
+    private var timerEpochSequence: UInt64 = 0
 
     private var isExecutingOperation = false
     private var operationWaiters: [CheckedContinuation<Void, Never>] = []
@@ -252,16 +254,16 @@ public actor PlaylistPlaybackController {
 
             if var existing = slotRecords[slot], existing.playlist.id == playlist.id {
                 let wasRotating = existing.isEffectivelyRotating
-                let oldInterval = existing.playlist.rotationInterval
                 reconcileRecord(&existing, with: playlist, availableByID: availableByID)
                 let nowRotating = existing.isEffectivelyRotating
+                let intervalChanged = existing.armedIntervalSeconds != playlist.rotationInterval.seconds
 
                 if !nowRotating {
-                    existing.timerEpoch &+= 1
+                    existing.timerEpoch = nextTimerEpoch()
                     slotRecords[slot] = existing
                     teardown.replaceTimerTask(nil, for: slot)
-                } else if !wasRotating || oldInterval != playlist.rotationInterval || !teardown.hasTimerTask(for: slot) {
-                    existing.timerEpoch &+= 1
+                } else if !wasRotating || intervalChanged || !teardown.hasTimerTask(for: slot) {
+                    existing.timerEpoch = nextTimerEpoch()
                     slotRecords[slot] = existing
                     armTimerIfActive(
                         for: slot,
@@ -396,7 +398,7 @@ public actor PlaylistPlaybackController {
 
         record.isDesktopPausedByManualApply = false
         record.isLockScreenPausedByManualApply = false
-        record.timerEpoch &+= 1
+        record.timerEpoch = nextTimerEpoch()
         teardown.replaceTimerTask(nil, for: slot)
 
         guard record.isEffectivelyRotating else {
@@ -448,7 +450,7 @@ public actor PlaylistPlaybackController {
             guard var record = slotRecords[slot] else { continue }
             record.isDesktopPausedByManualApply = true
             if !record.isEffectivelyRotating {
-                record.timerEpoch &+= 1
+                record.timerEpoch = nextTimerEpoch()
                 teardown.replaceTimerTask(nil, for: slot)
             }
             slotRecords[slot] = record
@@ -463,7 +465,7 @@ public actor PlaylistPlaybackController {
             guard var record = slotRecords[slot] else { continue }
             record.isLockScreenPausedByManualApply = true
             if !record.isEffectivelyRotating {
-                record.timerEpoch &+= 1
+                record.timerEpoch = nextTimerEpoch()
                 teardown.replaceTimerTask(nil, for: slot)
             }
             slotRecords[slot] = record
@@ -493,12 +495,12 @@ public actor PlaylistPlaybackController {
 
             if !nowRotating {
                 if wasRotating || teardown.hasTimerTask(for: slot) {
-                    record.timerEpoch &+= 1
+                    record.timerEpoch = nextTimerEpoch()
                     teardown.replaceTimerTask(nil, for: slot)
                 }
                 slotRecords[slot] = record
             } else if !wasRotating || !teardown.hasTimerTask(for: slot) {
-                record.timerEpoch &+= 1
+                record.timerEpoch = nextTimerEpoch()
                 slotRecords[slot] = record
                 armTimerIfActive(
                     for: slot,
@@ -524,6 +526,9 @@ public actor PlaylistPlaybackController {
         onRotation = nil
         teardown.cancelAll()
         slotRecords.removeAll()
+        desktopPausedByScheduler = false
+        lockScreenPausedByScheduler = false
+        pausedByAutoPause = false
     }
 
     private enum StepDirection {
@@ -558,7 +563,7 @@ public actor PlaylistPlaybackController {
             record.isLockScreenPausedByManualApply = false
         }
 
-        record.timerEpoch &+= 1
+        record.timerEpoch = nextTimerEpoch()
         teardown.replaceTimerTask(nil, for: slot)
 
         guard record.isEffectivelyRotating else {
@@ -630,18 +635,22 @@ public actor PlaylistPlaybackController {
     ) {
         guard lifecycleEpoch == expectedLifecycleEpoch,
               onRotation != nil,
-              let record = slotRecords[slot],
+              var record = slotRecords[slot],
               record.timerEpoch == expectedTimerEpoch,
               record.isEffectivelyRotating else {
             return
         }
 
-        let intervalSeconds = record.playlist.rotationInterval.seconds
+        let initialIntervalSeconds = record.playlist.rotationInterval.seconds
+        record.armedIntervalSeconds = initialIntervalSeconds
+        slotRecords[slot] = record
+
         let sleepFn = self.sleep
         let logger = self.logger
 
         // Capture weak self while sleeping so dropping the controller cancels timers in deinit immediately.
         let task = Task<Void, Never> { [weak self] in
+            var intervalSeconds = initialIntervalSeconds
             while !Task.isCancelled {
                 do {
                     try await sleepFn(intervalSeconds)
@@ -657,13 +666,14 @@ public actor PlaylistPlaybackController {
                 }
 
                 guard !Task.isCancelled else { return }
-                guard let shouldContinue = await self?.handleTimerTick(
+                guard let nextIntervalSeconds = await self?.handleTimerTick(
                     for: slot,
                     expectedLifecycleEpoch: expectedLifecycleEpoch,
                     expectedTimerEpoch: expectedTimerEpoch
-                ), shouldContinue else {
+                ) else {
                     return
                 }
+                intervalSeconds = nextIntervalSeconds
             }
         }
         teardown.replaceTimerTask(task, for: slot)
@@ -673,14 +683,14 @@ public actor PlaylistPlaybackController {
         for slot: PlaylistSlot,
         expectedLifecycleEpoch: UInt64,
         expectedTimerEpoch: UInt64
-    ) async -> Bool {
+    ) async -> TimeInterval? {
         guard !Task.isCancelled,
               lifecycleEpoch == expectedLifecycleEpoch,
               let initialRecord = slotRecords[slot],
               initialRecord.timerEpoch == expectedTimerEpoch,
               initialRecord.isEffectivelyRotating,
               onRotation != nil else {
-            return false
+            return nil
         }
 
         let allItems = await libraryStore.allItems()
@@ -691,26 +701,29 @@ public actor PlaylistPlaybackController {
               var record = slotRecords[slot],
               record.timerEpoch == expectedTimerEpoch,
               let handler = onRotation else {
-            return false
+            return nil
         }
 
         guard let latestPlaylist else {
             teardown.replaceTimerTask(nil, for: slot)
             slotRecords.removeValue(forKey: slot)
-            return false
+            return nil
         }
 
         let availableByID = Self.availableItemsByID(from: allItems)
         reconcileRecord(&record, with: latestPlaylist, availableByID: availableByID)
 
         guard record.isEffectivelyRotating, let item = stepForwardItem(in: &record) else {
-            record.timerEpoch &+= 1
+            record.timerEpoch = nextTimerEpoch()
             slotRecords[slot] = record
             teardown.replaceTimerTask(nil, for: slot)
-            return false
+            return nil
         }
 
+        let nextIntervalSeconds = record.playlist.rotationInterval.seconds
+        record.armedIntervalSeconds = nextIntervalSeconds
         slotRecords[slot] = record
+
         let state = record.runtimeState
         let event = PlaylistRotationEvent(
             slot: slot,
@@ -728,10 +741,21 @@ public actor PlaylistPlaybackController {
               postRecord.timerEpoch == expectedTimerEpoch,
               postRecord.isEffectivelyRotating,
               onRotation != nil else {
-            return false
+            return nil
         }
 
-        return true
+        let refreshedIntervalSeconds = postRecord.playlist.rotationInterval.seconds
+        if postRecord.armedIntervalSeconds != refreshedIntervalSeconds {
+            var updatedPostRecord = postRecord
+            updatedPostRecord.armedIntervalSeconds = refreshedIntervalSeconds
+            slotRecords[slot] = updatedPostRecord
+        }
+        return refreshedIntervalSeconds
+    }
+
+    private func nextTimerEpoch() -> UInt64 {
+        timerEpochSequence &+= 1
+        return timerEpochSequence
     }
 
     private func makeFreshRecord(
@@ -753,7 +777,8 @@ public actor PlaylistPlaybackController {
             isDesktopPausedByScheduler: desktopPausedByScheduler,
             isLockScreenPausedByScheduler: lockScreenPausedByScheduler,
             isPausedByAutoPause: pausedByAutoPause,
-            timerEpoch: 0
+            armedIntervalSeconds: playlist.rotationInterval.seconds,
+            timerEpoch: nextTimerEpoch()
         )
     }
 

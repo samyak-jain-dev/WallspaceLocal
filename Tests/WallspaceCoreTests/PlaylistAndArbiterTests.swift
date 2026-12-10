@@ -595,7 +595,66 @@ struct PlaylistAndArbiterTests {
         await events.waitUntilCount(atLeast: 3)
         #expect(events.all().last?.item.id == wB.id)
 
+        try await controller.stopSlot(.desktopOnly)
         await controller.stopAll()
+
+        // Verify offline skipping in shuffle mode without calling syncWithStores() first.
+        try Data("a-restored".utf8).write(to: fileA)
+        try Data("c-restored".utf8).write(to: fileC)
+        _ = await harness.libraryStore.scanWatchedFolders([watchedRoot])
+
+        let shuffledMix = try await harness.playlistsStore.createPlaylist(
+            name: "Shuffled Watched Mix",
+            wallpaperIDs: [wA.id, wB.id, wC.id],
+            rotationInterval: .fiveMinutes,
+            isShuffleEnabled: true
+        )
+        let shuffleSleeper = TestControllableSleeper()
+        let shuffleShuffler = ScriptedShuffler(sequences: [
+            [wA.id, wB.id, wC.id],
+            [wC.id, wA.id, wB.id]
+        ])
+        let shuffleEvents = TestEventRecorder<PlaylistRotationEvent>()
+        let shuffleController = PlaylistPlaybackController(
+            playlistsStore: harness.playlistsStore,
+            libraryStore: harness.libraryStore,
+            sleep: { try await shuffleSleeper.sleep($0) },
+            shuffler: { shuffleShuffler.shuffle($0) },
+            logger: harness.logger
+        )
+        await shuffleController.start { event in
+            shuffleEvents.append(event)
+        }
+        try await shuffleController.activate(playlistID: shuffledMix.id, for: .desktopOnly)
+        await shuffleEvents.waitUntilCount(atLeast: 1)
+        await shuffleSleeper.waitForSleepCall(atLeast: 1)
+        #expect(shuffleEvents.all().last?.item.id == wA.id)
+
+        // Mark Beta offline in library; shuffle bag [wB, wC] must skip wB and emit wC on tick.
+        try FileManager.default.removeItem(at: fileB)
+        _ = await harness.libraryStore.scanWatchedFolders([watchedRoot])
+        #expect(shuffleSleeper.resumeNextWaiter() == true)
+        await shuffleEvents.waitUntilCount(atLeast: 2)
+        await shuffleSleeper.waitForSleepCall(atLeast: 2)
+        #expect(shuffleEvents.all().last?.item.id == wC.id)
+
+        // Mark remaining items offline; next tick stops cleanly with zero infinite loops.
+        try FileManager.default.removeItem(at: fileA)
+        try FileManager.default.removeItem(at: fileC)
+        _ = await harness.libraryStore.scanWatchedFolders([watchedRoot])
+        #expect(shuffleSleeper.resumeNextWaiter() == true)
+        for _ in 0..<40 {
+            if await shuffleController.runtimeStates()[.desktopOnly]?.playableCount == 0 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(shuffleSleeper.activeWaiterCount() == 0)
+        let shuffleAllOffline = try #require(await shuffleController.runtimeStates()[.desktopOnly])
+        #expect(shuffleAllOffline.playableCount == 0)
+        #expect(shuffleAllOffline.isEffectivelyRotatingDesktop == false)
+
+        await shuffleController.stopAll()
     }
 
     @Test("Arbiter enforces per-target mutual exclusion while permitting split-target simultaneous operation")
@@ -837,6 +896,7 @@ struct PlaylistAndArbiterTests {
 
         // Stepping next manually also targets ONLY Lock Screen while Desktop is scheduler-claimed.
         _ = await arbiter.stepNextPlaylist(slot: .combined)
+        await playlistSleeper.waitForSleepCall(atLeast: 3)
         #expect(handler.lockScreenApplies.all().last?.id == p3.id)
         #expect(handler.desktopApplies.all().count == desktopCountBeforeTick)
 
@@ -849,8 +909,33 @@ struct PlaylistAndArbiterTests {
 
         #expect(playlistSleeper.resumeNextWaiter() == true)
         await handler.desktopApplies.waitUntilCount(atLeast: desktopCountBeforeTick + 1)
+        await playlistSleeper.waitForSleepCall(atLeast: 4)
         #expect(handler.desktopApplies.all().last?.id == p1.id)
         #expect(handler.lockScreenApplies.all().last?.id == p1.id)
+
+        // Symmetric case: Lock Screen claimed by Light/Dark ONLY pauses Lock Screen while Desktop continues.
+        let lightWP = try await registerWallpaper(in: harness, filename: "light.jpg", title: "Light")
+        let lockClaimed = try await arbiter.updateLightDarkConfig(LightDarkConfig(
+            isEnabled: true,
+            lightWallpaperID: lightWP.id,
+            darkWallpaperID: lightWP.id,
+            applyToDesktop: false,
+            applyToLockScreen: true
+        ))
+        let lockClaimedSlot = try #require(lockClaimed.activeSlots[.combined])
+        #expect(lockClaimedSlot.isDesktopPausedByScheduler == false)
+        #expect(lockClaimedSlot.isLockScreenPausedByScheduler == true)
+        #expect(lockClaimedSlot.isEffectivelyRotatingDesktop == true)
+        #expect(lockClaimedSlot.isEffectivelyRotatingLockScreen == false)
+        #expect(handler.lockScreenApplies.all().last?.id == lightWP.id)
+
+        let lockCountBeforeTick = handler.lockScreenApplies.all().count
+        let desktopCountBeforeLockClaimedTick = handler.desktopApplies.all().count
+        #expect(playlistSleeper.resumeNextWaiter() == true)
+        await handler.desktopApplies.waitUntilCount(atLeast: desktopCountBeforeLockClaimedTick + 1)
+        await playlistSleeper.waitForSleepCall(atLeast: 5)
+        #expect(handler.desktopApplies.all().last?.id == p2.id)
+        #expect(handler.lockScreenApplies.all().count == lockCountBeforeTick)
 
         await arbiter.stopAll()
     }
@@ -1209,10 +1294,22 @@ struct PlaylistAndArbiterTests {
         #expect(handler.desktopApplies.all().count == countBeforeResume + 1)
         await playlistSleeper.waitForSleepCall(atLeast: 8)
 
-        // syncAfterLibraryOrPlaylistMutation reconciles interval edits live.
+        // Rotation interval edit in store before tick fires must apply updated interval on next sleep without waiting for syncWithStores().
+        _ = try await harness.playlistsStore.setRotationInterval(.thirtyMinutes, for: twoItemShuffled.id)
+        let sleepCountBeforeIntervalTick = playlistSleeper.durations().count
+        #expect(playlistSleeper.resumeNextWaiter() == true)
+        await playlistSleeper.waitForSleepCall(atLeast: sleepCountBeforeIntervalTick + 1)
+        #expect(playlistSleeper.durations().last == 1800.0)
+
+        // Calling syncAfterLibraryOrPlaylistMutation afterwards sees the interval is already armed and keeps the existing timer.
+        _ = await arbiter.syncAfterLibraryOrPlaylistMutation()
+        #expect(playlistSleeper.durations().count == sleepCountBeforeIntervalTick + 1)
+        #expect(playlistSleeper.activeWaiterCount() == 1)
+
+        // syncAfterLibraryOrPlaylistMutation reconciles interval edits live when called before a tick fires.
         _ = try await harness.playlistsStore.setRotationInterval(.oneHour, for: twoItemShuffled.id)
         _ = await arbiter.syncAfterLibraryOrPlaylistMutation()
-        await playlistSleeper.waitForSleepCall(atLeast: 9)
+        await playlistSleeper.waitForSleepCall(atLeast: sleepCountBeforeIntervalTick + 2)
         #expect(playlistSleeper.durations().last == 3600.0)
 
         // stopPlaylistSlot clears persisted active slot and runtime state.
@@ -1257,5 +1354,32 @@ struct PlaylistAndArbiterTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(deinitSleeper.activeWaiterCount() == 0)
+
+        // Verify stopAll() clears external pause flags so a fresh start without setExternalPause rotates cleanly.
+        let resetSleeper = TestControllableSleeper()
+        let resetEvents = TestEventRecorder<PlaylistRotationEvent>()
+        let resetController = PlaylistPlaybackController(
+            playlistsStore: harness.playlistsStore,
+            libraryStore: harness.libraryStore,
+            sleep: { try await resetSleeper.sleep($0) },
+            logger: harness.logger
+        )
+        _ = try await harness.playlistsStore.setActivePlaylist(twoItemShuffled.id, for: .desktopOnly)
+        await resetController.setExternalPause(
+            desktopPausedByScheduler: true,
+            lockScreenPausedByScheduler: true,
+            pausedByAutoPause: true
+        )
+        await resetController.stopAll()
+        await resetController.start { event in
+            resetEvents.append(event)
+        }
+        await resetEvents.waitUntilCount(atLeast: 1)
+        let restartedState = try #require(await resetController.runtimeStates()[.desktopOnly])
+        #expect(restartedState.isDesktopPausedByScheduler == false)
+        #expect(restartedState.isLockScreenPausedByScheduler == false)
+        #expect(restartedState.isPausedByAutoPause == false)
+        #expect(restartedState.isEffectivelyRotatingDesktop == true)
+        await resetController.stopAll()
     }
 }

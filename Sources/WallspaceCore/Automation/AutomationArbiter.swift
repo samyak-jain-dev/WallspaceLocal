@@ -89,6 +89,7 @@ public actor AutomationArbiter {
         arbiterEpoch &+= 1
         let expectedEpoch = arbiterEpoch
         self.applyHandler = applyHandler
+        self.isPausedByAutoPause = false
 
         let loadedState = await stateStore.currentState()
         let _ = await playlistsStore.currentDocument()
