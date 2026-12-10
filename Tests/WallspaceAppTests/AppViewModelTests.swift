@@ -2919,4 +2919,104 @@ struct AppViewModelTests {
         #expect(!vm.isBootstrapped)
         #expect(vm.loadingState == .idle)
     }
+
+    @Test("SettingsView all 7 sections and updated RootShellView with Settings button render cleanly in NSHostingView")
+    func testSettingsViewAllSectionsAndUpdatedRootShellRenderCleanly() async throws {
+        let harness = try makePR5Harness(
+            initialOccludedDisplays: ["1"],
+            initialPowerStatus: PowerStatusSnapshot(
+                isLowPowerModeEnabled: true,
+                isOnBattery: true,
+                batteryPercent: 35
+            ),
+            initialLoginStatus: .requiresApproval,
+            enableSystemMonitors: true
+        )
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let vm = harness.viewModel
+        let watchedDir = harness.baseURL.appendingPathComponent("WatchedFolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: watchedDir, withIntermediateDirectories: true)
+        try AppTestFixtures.createSamplePNG(
+            at: watchedDir.appendingPathComponent("dawn_ridge.png", isDirectory: false),
+            width: 320,
+            height: 180
+        )
+
+        await harness.logger.log(.info, category: "SettingsSmoke", "Loaded local settings test fixture.")
+        await harness.logger.log(.warning, category: "SettingsSmoke", "Simulated battery warning entry.")
+        await harness.logger.log(.error, category: "SettingsSmoke", "Simulated diagnostic error entry.")
+
+        await vm.bootstrap()
+        await vm.addWatchedFolder(watchedDir)
+
+        let videoItem = try #require(vm.availableItems.first { $0.mediaKind == .video })
+        let imageItem = try #require(vm.availableItems.first { $0.mediaKind == .image })
+        await vm.apply(videoItem, target: .allDisplays)
+        await vm.apply(imageItem, target: .display("2"))
+        await vm.apply(imageItem, target: .lockScreen)
+        await vm.assignWallpaperToDayNight(videoItem, phase: .day)
+        await vm.assignWallpaperToLightDark(imageItem, mode: .dark)
+        await vm.refreshSystemStats()
+        await vm.refreshLogs()
+
+        #expect(SettingsSection.allCases.map(\.title) == [
+            "General",
+            "Playback",
+            "Automation",
+            "Power & Pause",
+            "Storage & Cache",
+            "Logs",
+            "About"
+        ])
+        #expect(vm.activeLockScreenWallpaperID == imageItem.id)
+        #expect(vm.perMonitorOverrides["2"] == imageItem.id)
+        #expect(!vm.watchedFolders.isEmpty)
+        #expect(!vm.logText.isEmpty)
+
+        func assertLayoutsCleanly<V: View>(_ view: V, sizes: [CGSize]) {
+            for size in sizes {
+                let hostingView = NSHostingView(
+                    rootView: AnyView(view.frame(width: size.width, height: size.height))
+                )
+                hostingView.frame = NSRect(origin: .zero, size: size)
+                hostingView.layoutSubtreeIfNeeded()
+                #expect(hostingView.fittingSize.width > 0)
+                #expect(hostingView.fittingSize.height > 0)
+                #expect(hostingView.fittingSize.width <= size.width)
+                #expect(hostingView.bounds.size == size)
+
+                hostingView.rootView = AnyView(EmptyView())
+                hostingView.layoutSubtreeIfNeeded()
+            }
+        }
+
+        let settingsSizes = [
+            CGSize(width: 680, height: 500),
+            CGSize(width: 760, height: 580)
+        ]
+        for section in SettingsSection.allCases {
+            assertLayoutsCleanly(
+                SettingsView(viewModel: vm, initialSection: section),
+                sizes: settingsSizes
+            )
+        }
+
+        let rootShellSizes = [
+            CGSize(width: 900, height: 620),
+            CGSize(width: 1240, height: 820)
+        ]
+        for tab in WallspaceTab.allCases {
+            vm.selectedTab = tab
+            assertLayoutsCleanly(
+                RootShellView(viewModel: vm, onImportRequested: {}, onOpenSettings: {}),
+                sizes: rootShellSizes
+            )
+        }
+
+        await vm.shutdownAndWait()
+    }
 }
