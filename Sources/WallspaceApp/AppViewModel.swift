@@ -107,6 +107,21 @@ private final class AutomationBridge: AutomationApplyHandling {
     }
 }
 
+@MainActor
+private final class AutoPauseBridge: AutoPauseApplying {
+    private weak var viewModel: AppViewModel?
+    private let expectedEpoch: UInt64
+
+    init(viewModel: AppViewModel, expectedEpoch: UInt64) {
+        self.viewModel = viewModel
+        self.expectedEpoch = expectedEpoch
+    }
+
+    func applyAutoPauseState(_ snapshot: AutoPauseStateSnapshot) async {
+        await viewModel?.handleAutoPauseState(snapshot, expectedEpoch: expectedEpoch)
+    }
+}
+
 private struct SplitMix64Generator: RandomNumberGenerator {
     private var state: UInt64
 
@@ -145,7 +160,17 @@ final class AppViewModel {
     @ObservationIgnored private let dayNightScheduler: DayNightScheduler
     @ObservationIgnored private let lightDarkController: LightDarkController
     @ObservationIgnored private let automationArbiter: AutomationArbiter
+    @ObservationIgnored private let cacheManager: CacheManager
+    @ObservationIgnored private let autoPauseCoordinator: AutoPauseCoordinator
+    @ObservationIgnored private let fullscreenMonitor: any FullscreenMonitoring
+    @ObservationIgnored private let powerMonitor: any PowerStateMonitoring
+    @ObservationIgnored private let statsMonitor: any SystemStatsProviding
+    @ObservationIgnored private let loginItemController: any LoginItemControlling
     @ObservationIgnored private let enableFolderWatcher: Bool
+    @ObservationIgnored private let enableSystemMonitors: Bool
+    @ObservationIgnored private let now: @Sendable () -> Date
+
+    @ObservationIgnored var onMenuBarStateChanged: (@MainActor () -> Void)? = nil
 
     @ObservationIgnored private var folderWatcher: FolderWatcher?
     @ObservationIgnored private var pendingDeepLinks: [URL] = []
@@ -158,6 +183,10 @@ final class AppViewModel {
     @ObservationIgnored private var lifecycleEpoch: UInt64 = 0
     @ObservationIgnored private var pendingArbiterStopTask: Task<Void, Never>?
     @ObservationIgnored private var pendingArbiterStopID: UUID?
+    @ObservationIgnored private var pendingAutoPauseStopTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingAutoPauseStopID: UUID?
+    @ObservationIgnored private var lastFullscreenPausedDisplays: Set<String> = []
+    @ObservationIgnored private var isAutomationArbiterRunning = false
 
     var pendingDeepLinkCount: Int {
         pendingDeepLinks.count
@@ -201,6 +230,25 @@ final class AppViewModel {
     var desktopClaimedByScheduler: AutomationSchedulerSource? = nil
     var lockScreenClaimedByScheduler: AutomationSchedulerSource? = nil
 
+    var autoPauseSettings: AutoPauseSettings = .default
+    var autoPauseSnapshot: AutoPauseStateSnapshot = AutoPauseCoordinator.evaluateSnapshot(
+        settings: .default,
+        userPausedAll: false,
+        powerStatus: .acDesktop,
+        rawFullscreenDisplays: []
+    )
+    var preferOriginalQuality: Bool = true
+    var syncStaticDesktopImage: Bool = true
+    var showMenuBarIcon: Bool = true
+    var keepRunningInMenuBar: Bool = true
+    var cacheAutoClearIntervalDays: Int = 0
+    var lastCacheAutoClearAt: Date? = nil
+    var perMonitorOverrides: [String: UUID] = [:]
+    var systemStats: SystemStatsSnapshot = .empty
+    var loginItemStatus: LoginItemStatus = .disabled
+    var logText: String = ""
+    var isRegeneratingStarters: Bool = false
+
     init(
         paths: StoragePaths,
         persistence: PersistenceStore,
@@ -221,7 +269,15 @@ final class AppViewModel {
         dayNightScheduler: DayNightScheduler? = nil,
         lightDarkController: LightDarkController? = nil,
         automationArbiter: AutomationArbiter? = nil,
-        enableFolderWatcher: Bool = true
+        cacheManager: CacheManager? = nil,
+        autoPauseCoordinator: AutoPauseCoordinator? = nil,
+        fullscreenMonitor: (any FullscreenMonitoring)? = nil,
+        powerMonitor: (any PowerStateMonitoring)? = nil,
+        statsMonitor: (any SystemStatsProviding)? = nil,
+        loginItemController: (any LoginItemControlling)? = nil,
+        enableFolderWatcher: Bool = true,
+        enableSystemMonitors: Bool = false,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         let resolvedPlaylistsStore = playlistsStore ?? PlaylistsStore(paths: paths, persistence: persistence)
         let resolvedPlaylistController = playlistController ?? PlaylistPlaybackController(
@@ -240,6 +296,12 @@ final class AppViewModel {
             lightDarkController: resolvedLightDarkController,
             logger: logger
         )
+        let resolvedCacheManager = cacheManager ?? CacheManager(paths: paths)
+        let resolvedAutoPauseCoordinator = autoPauseCoordinator ?? AutoPauseCoordinator()
+        let resolvedFullscreenMonitor = fullscreenMonitor ?? SystemFullscreenMonitor()
+        let resolvedPowerMonitor = powerMonitor ?? PowerStateMonitor()
+        let resolvedStatsMonitor = statsMonitor ?? SystemStatsMonitor(cacheManager: resolvedCacheManager)
+        let resolvedLoginItemController = loginItemController ?? LoginItemController()
 
         self.paths = paths
         self.persistence = persistence
@@ -260,7 +322,15 @@ final class AppViewModel {
         self.dayNightScheduler = resolvedDayNightScheduler
         self.lightDarkController = resolvedLightDarkController
         self.automationArbiter = resolvedAutomationArbiter
+        self.cacheManager = resolvedCacheManager
+        self.autoPauseCoordinator = resolvedAutoPauseCoordinator
+        self.fullscreenMonitor = resolvedFullscreenMonitor
+        self.powerMonitor = resolvedPowerMonitor
+        self.statsMonitor = resolvedStatsMonitor
+        self.loginItemController = resolvedLoginItemController
         self.enableFolderWatcher = enableFolderWatcher
+        self.enableSystemMonitors = enableSystemMonitors
+        self.now = now
 
         self.engine.onWarning = { [weak self] message in
             Task { @MainActor [weak self] in
@@ -334,6 +404,12 @@ final class AppViewModel {
             lightDarkController: lightDarkController,
             logger: logger
         )
+        let cacheManager = CacheManager(paths: paths)
+        let autoPauseCoordinator = AutoPauseCoordinator()
+        let fullscreenMonitor = SystemFullscreenMonitor()
+        let powerMonitor = PowerStateMonitor()
+        let statsMonitor = SystemStatsMonitor(cacheManager: cacheManager)
+        let loginItemController = LoginItemController()
         return AppViewModel(
             paths: paths,
             persistence: persistence,
@@ -354,7 +430,14 @@ final class AppViewModel {
             dayNightScheduler: dayNightScheduler,
             lightDarkController: lightDarkController,
             automationArbiter: automationArbiter,
-            enableFolderWatcher: true
+            cacheManager: cacheManager,
+            autoPauseCoordinator: autoPauseCoordinator,
+            fullscreenMonitor: fullscreenMonitor,
+            powerMonitor: powerMonitor,
+            statsMonitor: statsMonitor,
+            loginItemController: loginItemController,
+            enableFolderWatcher: true,
+            enableSystemMonitors: true
         )
     }
 
@@ -507,6 +590,82 @@ final class AppViewModel {
         [dayNightConfig.isEnabled, lightDarkConfig.isEnabled].filter { $0 }.count
     }
 
+    var isUserPausedAll: Bool {
+        autoPauseSnapshot.userPausedAll
+    }
+
+    var isEffectivelyPausedAll: Bool {
+        autoPauseSnapshot.isEffectivelyPausedAll
+    }
+
+    var primaryActivePlaylistSlot: PlaylistSlot? {
+        if activeCombinedPlaylistID != nil {
+            return .combined
+        }
+        if activeDesktopOnlyPlaylistID != nil {
+            return .desktopOnly
+        }
+        if activeLockScreenOnlyPlaylistID != nil {
+            return .lockScreenOnly
+        }
+        return nil
+    }
+
+    var primaryActivePlaylist: WallpaperPlaylist? {
+        guard let slot = primaryActivePlaylistSlot else { return nil }
+        let targetID: UUID?
+        switch slot {
+        case .combined:
+            targetID = activeCombinedPlaylistID
+        case .desktopOnly:
+            targetID = activeDesktopOnlyPlaylistID
+        case .lockScreenOnly:
+            targetID = activeLockScreenOnlyPlaylistID
+        }
+        guard let targetID else { return nil }
+        return playlists.first { $0.id == targetID }
+    }
+
+    var currentPreviewWallpaperItem: WallpaperItem? {
+        if let mainDisplay = displays.first(where: \.isMain),
+           let id = activeAssignments[mainDisplay.displayID],
+           let assigned = item(for: id) {
+            return assigned
+        }
+        for display in displays {
+            if let id = activeAssignments[display.displayID],
+               let assigned = item(for: id) {
+                return assigned
+            }
+        }
+        if let lockID = activeLockScreenWallpaperID,
+           let lockItem = item(for: lockID) {
+            return lockItem
+        }
+        return recentItems.first ?? availableItems.first
+    }
+
+    var activePauseSummaryLabel: String {
+        guard autoPauseSnapshot.isEffectivelyPausedAll
+                || !autoPauseSnapshot.fullscreenAutoPausedDisplays.isEmpty else {
+            return "Playing"
+        }
+        let labels = autoPauseSnapshot.activeReasons.map(\.label)
+        return labels.isEmpty ? "Paused" : labels.joined(separator: ", ")
+    }
+
+    var appSupportDirectoryURL: URL {
+        paths.appSupportDirectory
+    }
+
+    var cachesDirectoryURL: URL {
+        paths.cachesDirectory
+    }
+
+    var logFileURL: URL {
+        paths.logFileURL
+    }
+
     func playlistsContaining(wallpaperID: UUID) -> [WallpaperPlaylist] {
         playlists.filter { $0.wallpaperIDs.contains(wallpaperID) }
     }
@@ -540,6 +699,7 @@ final class AppViewModel {
 
         let expectedEpoch = lifecycleEpoch
         await pendingArbiterStopTask?.value
+        await pendingAutoPauseStopTask?.value
         guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
             return
         }
@@ -547,49 +707,191 @@ final class AppViewModel {
         loadingState = .loading("Preparing local wallpaper library...")
         do {
             try paths.ensureDirectoriesExist()
-            let loadedState = await stateStore.load()
+            var loadedState = await stateStore.load()
             let loadedLibrary = await libraryStore.load()
             let loadedPlaylists = await playlistsStore.load()
-            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
+
+            if loadedState.cacheAutoClearIntervalDays > 0 {
+                let currentTime = now()
+                if loadedState.lastCacheAutoClearAt == nil {
+                    if let updated = try? await stateStore.update({ state in
+                        if state.cacheAutoClearIntervalDays > 0 && state.lastCacheAutoClearAt == nil {
+                            state.lastCacheAutoClearAt = currentTime
+                        }
+                    }) {
+                        loadedState = updated
+                    }
+                    guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                        if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                            teardownRuntime(clearPendingDeepLinks: false)
+                        }
+                        return
+                    }
+                } else if (try? cacheManager.clearCachesIfDue(
+                    intervalDays: loadedState.cacheAutoClearIntervalDays,
+                    lastClearedAt: loadedState.lastCacheAutoClearAt,
+                    now: currentTime
+                )) == true {
+                    let intervalDays = loadedState.cacheAutoClearIntervalDays
+                    if let updated = try? await stateStore.update({ state in
+                        state.lastCacheAutoClearAt = currentTime
+                    }) {
+                        loadedState = updated
+                    }
+                    guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                        if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                            teardownRuntime(clearPendingDeepLinks: false)
+                        }
+                        return
+                    }
+                    await logger.log(
+                        .info,
+                        category: "AppViewModel",
+                        "Automatically cleared disk caches after \(intervalDays)-day schedule."
+                    )
+                    guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                        if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                            teardownRuntime(clearPendingDeepLinks: false)
+                        }
+                        return
+                    }
+                }
+            }
 
             customCategories = loadedLibrary.customCategories
-            watchedFolders = loadedState.watchedFolders
-            recentsIDs = loadedState.recentsIDs
-            playbackSpeed = loadedState.playbackSpeed
+            applyStateDocument(loadedState)
             playlists = loadedPlaylists.playlists
             selectedPlaylistID = loadedPlaylists.playlists.first?.id
             activeCombinedPlaylistID = loadedPlaylists.activeCombinedPlaylistID
             activeDesktopOnlyPlaylistID = loadedPlaylists.activeDesktopOnlyPlaylistID
             activeLockScreenOnlyPlaylistID = loadedPlaylists.activeLockScreenOnlyPlaylistID
-            dayNightConfig = loadedState.dayNight
-            lightDarkConfig = loadedState.lightDark
 
             loadingState = .loading("Generating starter wallpapers...")
             _ = try await starterGenerator.ensureStartersExist(registerIn: libraryStore)
-            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
 
             if !loadedState.watchedFolders.isEmpty {
                 loadingState = .loading("Scanning watched folders...")
                 let roots = loadedState.watchedFolders.map { URL(fileURLWithPath: $0, isDirectory: true) }
                 _ = await libraryStore.scanWatchedFolders(roots)
-                guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+                guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                    if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                        teardownRuntime(clearPendingDeepLinks: false)
+                    }
+                    return
+                }
             }
 
             refreshDisplays()
+            let initialPower = enableSystemMonitors ? powerMonitor.currentStatus() : .acDesktop
+            let initialFullscreen = enableSystemMonitors
+                ? fullscreenMonitor.currentOccludedDisplays(includeMaximized: loadedState.autoPause.pauseOnMaximizedWindow)
+                : []
+            let autoPauseBridge = AutoPauseBridge(viewModel: self, expectedEpoch: expectedEpoch)
+            let initialAutoPause = await autoPauseCoordinator.start(
+                settings: loadedState.autoPause,
+                initialPowerStatus: initialPower,
+                initialFullscreenDisplays: initialFullscreen,
+                applyHandler: autoPauseBridge
+            )
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
+            autoPauseSnapshot = initialAutoPause
+            autoPauseSettings = initialAutoPause.settings
+
             loadingState = .loading("Starting desktop wallpaper engine...")
             await engine.startAndRestore()
-            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
 
+            let initialArbiterAutoPause = autoPauseSnapshot.shouldPausePlaylists
             let bridge = AutomationBridge(viewModel: self, expectedEpoch: expectedEpoch)
-            await automationArbiter.start(applyHandler: bridge)
-            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+            await automationArbiter.start(
+                applyHandler: bridge,
+                initialPausedByAutoPause: initialArbiterAutoPause
+            )
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
+            isAutomationArbiterRunning = true
+            if autoPauseSnapshot.shouldPausePlaylists != initialArbiterAutoPause {
+                let syncedSnapshot = await automationArbiter.setAutoPausePausedPlaylists(
+                    autoPauseSnapshot.shouldPausePlaylists
+                )
+                guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                    if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                        teardownRuntime(clearPendingDeepLinks: false)
+                    }
+                    return
+                }
+                applyAutomationSnapshot(syncedSnapshot)
+            }
 
             updateFolderWatcher()
             await syncFromStores(expectedEpoch: expectedEpoch)
-            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
+
+            await refreshSystemStats(expectedEpoch: expectedEpoch)
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
+            refreshLoginItemStatus()
+            await refreshLogs(expectedEpoch: expectedEpoch)
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
+
+            if enableSystemMonitors {
+                fullscreenMonitor.start(includeMaximized: loadedState.autoPause.pauseOnMaximizedWindow) { [weak self] occluded in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.lifecycleEpoch == expectedEpoch else { return }
+                        await self.autoPauseCoordinator.updateFullscreenDisplays(occluded)
+                    }
+                }
+                powerMonitor.start { [weak self] status in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.lifecycleEpoch == expectedEpoch else { return }
+                        await self.autoPauseCoordinator.updatePowerStatus(status)
+                    }
+                }
+            }
 
             isBootstrapped = true
             loadingState = .ready
+            onMenuBarStateChanged?()
 
             let queuedLinks = pendingDeepLinks
             pendingDeepLinks.removeAll()
@@ -599,7 +901,7 @@ final class AppViewModel {
             }
         } catch is CancellationError {
             if lifecycleEpoch == expectedEpoch {
-                loadingState = .idle
+                teardownRuntime(clearPendingDeepLinks: false)
             }
         } catch {
             guard lifecycleEpoch == expectedEpoch else { return }
@@ -612,6 +914,9 @@ final class AppViewModel {
 
     func refreshDisplays() {
         displays = screenProvider.currentDisplays()
+        if isBootstrapped {
+            onMenuBarStateChanged?()
+        }
     }
 
     func apply(_ item: WallpaperItem, target: ApplyTarget? = nil) async {
@@ -693,6 +998,7 @@ final class AppViewModel {
             try await engine.setPlaybackSpeed(speed)
             guard lifecycleEpoch == expectedEpoch else { return }
             playbackSpeed = speed
+            onMenuBarStateChanged?()
             showToast(kind: .info, message: "Playback speed set to \(speed.label).")
         } catch is CancellationError {
             return
@@ -1125,21 +1431,42 @@ final class AppViewModel {
     }
 
     func shutdown() {
+        teardownRuntime(clearPendingDeepLinks: true)
+    }
+
+    func shutdownAndWait() async {
+        shutdown()
+        await pendingArbiterStopTask?.value
+        await pendingAutoPauseStopTask?.value
+    }
+
+    private func teardownRuntime(clearPendingDeepLinks: Bool) {
         lifecycleEpoch &+= 1
+        isAutomationArbiterRunning = false
         folderScanTask?.cancel()
         folderScanTask = nil
         folderScanTaskID = nil
         toastDismissTask?.cancel()
         toastDismissTask = nil
         activeToast = nil
+        fullscreenMonitor.stop()
+        powerMonitor.stop()
         folderWatcher?.stop()
         folderWatcher = nil
+        engine.setPaused(false, forDisplay: nil)
+        for displayID in lastFullscreenPausedDisplays.union(engine.pausedDisplayIDs) {
+            engine.setPaused(false, forDisplay: displayID)
+        }
+        lastFullscreenPausedDisplays.removeAll()
         engine.stopAll()
         isBootstrapped = false
         loadingState = .idle
         needsFollowUpWatcherScan = false
-        pendingDeepLinks.removeAll()
+        if clearPendingDeepLinks {
+            pendingDeepLinks.removeAll()
+        }
         resetAutomationState()
+        resetPR5State()
 
         let arbiter = automationArbiter
         let previousStopTask = pendingArbiterStopTask
@@ -1153,11 +1480,421 @@ final class AppViewModel {
                 self?.pendingArbiterStopID = nil
             }
         }
+
+        let coordinator = autoPauseCoordinator
+        let previousAutoPauseStopTask = pendingAutoPauseStopTask
+        let autoPauseStopID = UUID()
+        pendingAutoPauseStopID = autoPauseStopID
+        pendingAutoPauseStopTask = Task { @MainActor [weak self] in
+            await previousAutoPauseStopTask?.value
+            await coordinator.stop()
+            if self?.pendingAutoPauseStopID == autoPauseStopID {
+                self?.pendingAutoPauseStopTask = nil
+                self?.pendingAutoPauseStopID = nil
+            }
+        }
     }
 
-    func shutdownAndWait() async {
-        shutdown()
-        await pendingArbiterStopTask?.value
+    func toggleUserPause() async {
+        let expectedEpoch = lifecycleEpoch
+        let snapshot = await autoPauseCoordinator.toggleUserPausedAll()
+        guard lifecycleEpoch == expectedEpoch else { return }
+        if autoPauseSnapshot != snapshot {
+            autoPauseSnapshot = snapshot
+            onMenuBarStateChanged?()
+        }
+    }
+
+    func setUserPausedAll(_ paused: Bool) async {
+        let expectedEpoch = lifecycleEpoch
+        let snapshot = await autoPauseCoordinator.setUserPausedAll(paused)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        if autoPauseSnapshot != snapshot {
+            autoPauseSnapshot = snapshot
+            onMenuBarStateChanged?()
+        }
+    }
+
+    func updateAutoPauseSettings(_ settings: AutoPauseSettings) async {
+        let expectedEpoch = lifecycleEpoch
+        do {
+            let updated = try await stateStore.update { state in
+                state.autoPause = settings
+            }
+            guard lifecycleEpoch == expectedEpoch else { return }
+            autoPauseSettings = updated.autoPause
+            let snapshot = await autoPauseCoordinator.updateSettings(updated.autoPause)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            autoPauseSnapshot = snapshot
+            if enableSystemMonitors {
+                fullscreenMonitor.setIncludeMaximized(updated.autoPause.pauseOnMaximizedWindow)
+            }
+            onMenuBarStateChanged?()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(.error, category: "AppViewModel", "Failed to save Auto-Pause settings: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(kind: .error, message: "Could not save Auto-Pause settings: \(error.localizedDescription)")
+        }
+    }
+
+    func reapplyCurrentWallpaper() async {
+        let expectedEpoch = lifecycleEpoch
+        refreshDisplays()
+        await engine.reapplyAll()
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await syncFromStores(expectedEpoch: expectedEpoch)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        showToast(kind: .info, message: "Reapplied active wallpapers.")
+    }
+
+    func stepMenuBarNext() async {
+        let expectedEpoch = lifecycleEpoch
+        guard let slot = primaryActivePlaylistSlot else {
+            showToast(kind: .info, message: "No active playlist is currently running.")
+            return
+        }
+        await stepNextPlaylist(slot: slot)
+        guard lifecycleEpoch == expectedEpoch else { return }
+    }
+
+    func stepMenuBarPrevious() async {
+        let expectedEpoch = lifecycleEpoch
+        guard let slot = primaryActivePlaylistSlot else {
+            showToast(kind: .info, message: "No active playlist is currently running.")
+            return
+        }
+        await stepPreviousPlaylist(slot: slot)
+        guard lifecycleEpoch == expectedEpoch else { return }
+    }
+
+    func toggleMenuBarShuffle() async {
+        let expectedEpoch = lifecycleEpoch
+        guard let playlist = primaryActivePlaylist else {
+            showToast(kind: .info, message: "No active playlist is currently running.")
+            return
+        }
+        let nextShuffle = !playlist.isShuffleEnabled
+        await setPlaylistShuffleEnabled(nextShuffle, for: playlist.id)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        if let updated = playlists.first(where: { $0.id == playlist.id }),
+           updated.isShuffleEnabled == nextShuffle {
+            let stateLabel = updated.isShuffleEnabled ? "enabled" : "disabled"
+            showToast(kind: .info, message: "Shuffle \(stateLabel) for \"\(updated.name)\".")
+        }
+    }
+
+    func clearPerMonitorOverride(for displayID: String) async {
+        let expectedEpoch = lifecycleEpoch
+        do {
+            _ = try await stateStore.setPerMonitorOverride(displayID: displayID, wallpaperID: nil)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await engine.reapplyAll()
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await syncFromStores(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            let displayName = displays.first(where: { $0.displayID == displayID })?.localizedName
+                ?? "Display \(displayID)"
+            showToast(kind: .info, message: "Cleared pinned wallpaper for \(displayName).")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(.error, category: "AppViewModel", "Failed to clear override for display \(displayID): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(kind: .error, message: "Could not clear display override: \(error.localizedDescription)")
+        }
+    }
+
+    func setPreferOriginalQuality(_ enabled: Bool) async {
+        let expectedEpoch = lifecycleEpoch
+        guard let updated = await persistStateUpdate(
+            expectedEpoch: expectedEpoch,
+            errorContext: "Failed to update playback quality preference",
+            errorToastPrefix: "Could not update playback quality preference",
+            { $0.preferOriginalQuality = enabled }
+        ) else { return }
+        preferOriginalQuality = updated.preferOriginalQuality
+        onMenuBarStateChanged?()
+    }
+
+    func setSyncStaticDesktopImage(_ enabled: Bool) async {
+        let expectedEpoch = lifecycleEpoch
+        guard let updated = await persistStateUpdate(
+            expectedEpoch: expectedEpoch,
+            errorContext: "Failed to update static wallpaper sync setting",
+            errorToastPrefix: "Could not update desktop sync setting",
+            { $0.syncStaticDesktopImage = enabled }
+        ) else { return }
+        syncStaticDesktopImage = updated.syncStaticDesktopImage
+        if updated.syncStaticDesktopImage {
+            await engine.reapplyAll()
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await syncFromStores(expectedEpoch: expectedEpoch)
+        } else {
+            onMenuBarStateChanged?()
+        }
+    }
+
+    func setShowMenuBarIcon(_ enabled: Bool) async {
+        let expectedEpoch = lifecycleEpoch
+        guard let updated = await persistStateUpdate(
+            expectedEpoch: expectedEpoch,
+            errorContext: "Failed to update menu bar icon preference",
+            errorToastPrefix: "Could not update menu bar icon setting",
+            { $0.showMenuBarIcon = enabled }
+        ) else { return }
+        showMenuBarIcon = updated.showMenuBarIcon
+        onMenuBarStateChanged?()
+    }
+
+    func setKeepRunningInMenuBar(_ enabled: Bool) async {
+        let expectedEpoch = lifecycleEpoch
+        guard let updated = await persistStateUpdate(
+            expectedEpoch: expectedEpoch,
+            errorContext: "Failed to update background running preference",
+            errorToastPrefix: "Could not update background running setting",
+            { $0.keepRunningInMenuBar = enabled }
+        ) else { return }
+        keepRunningInMenuBar = updated.keepRunningInMenuBar
+        onMenuBarStateChanged?()
+    }
+
+    func setCacheAutoClearIntervalDays(_ days: Int) async {
+        let expectedEpoch = lifecycleEpoch
+        let clampedDays = max(0, days)
+        let currentTime = now()
+        guard let updated = await persistStateUpdate(
+            expectedEpoch: expectedEpoch,
+            errorContext: "Failed to update cache auto-clear interval",
+            errorToastPrefix: "Could not update cache schedule",
+            { state in
+                state.cacheAutoClearIntervalDays = clampedDays
+                if clampedDays > 0 && state.lastCacheAutoClearAt == nil {
+                    state.lastCacheAutoClearAt = currentTime
+                }
+            }
+        ) else { return }
+        cacheAutoClearIntervalDays = updated.cacheAutoClearIntervalDays
+        lastCacheAutoClearAt = updated.lastCacheAutoClearAt
+    }
+
+    private func persistStateUpdate(
+        expectedEpoch: UInt64,
+        errorContext: String,
+        errorToastPrefix: String,
+        _ transform: @Sendable (inout AppStateDocument) -> Void
+    ) async -> AppStateDocument? {
+        do {
+            let updated = try await stateStore.update(transform)
+            guard lifecycleEpoch == expectedEpoch else { return nil }
+            return updated
+        } catch is CancellationError {
+            return nil
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return nil }
+            await logger.log(.error, category: "AppViewModel", "\(errorContext): \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return nil }
+            showToast(kind: .error, message: "\(errorToastPrefix): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func clearDiskCache() async {
+        let expectedEpoch = lifecycleEpoch
+        do {
+            try cacheManager.clearCaches()
+            let clearedAt = now()
+            let updated = try await stateStore.update { state in
+                state.lastCacheAutoClearAt = clearedAt
+            }
+            guard lifecycleEpoch == expectedEpoch else { return }
+            lastCacheAutoClearAt = updated.lastCacheAutoClearAt
+            await refreshSystemStats(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(
+                .info,
+                category: "AppViewModel",
+                "Cleared disk caches (Thumbnails, StaticFrames, PreparedLockScreen)."
+            )
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await refreshLogs(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(
+                kind: .success,
+                message: "Cleared disk caches. Imported wallpapers and starters were preserved."
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(.error, category: "AppViewModel", "Failed to clear disk caches: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await refreshLogs(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(kind: .error, message: "Could not clear disk caches: \(error.localizedDescription)")
+        }
+    }
+
+    func clearRAM() async {
+        let expectedEpoch = lifecycleEpoch
+        URLCache.shared.removeAllCachedResponses()
+        await engine.reapplyAll()
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await syncFromStores(expectedEpoch: expectedEpoch)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await refreshSystemStats(expectedEpoch: expectedEpoch)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await logger.log(
+            .info,
+            category: "AppViewModel",
+            "Cleared in-memory URL caches and refreshed wallpaper playback surfaces."
+        )
+        guard lifecycleEpoch == expectedEpoch else { return }
+        await refreshLogs(expectedEpoch: expectedEpoch)
+        guard lifecycleEpoch == expectedEpoch else { return }
+        showToast(kind: .info, message: "Cleared memory cache and refreshed active wallpapers.")
+    }
+
+    func regenerateStarterPack() async {
+        guard !isRegeneratingStarters else { return }
+        let expectedEpoch = lifecycleEpoch
+        isRegeneratingStarters = true
+        defer {
+            if lifecycleEpoch == expectedEpoch {
+                isRegeneratingStarters = false
+            }
+        }
+
+        do {
+            let regenerated = try await starterGenerator.ensureStartersExist(
+                registerIn: libraryStore,
+                forceRegenerate: true
+            )
+            guard lifecycleEpoch == expectedEpoch else { return }
+            let refreshedItems = await libraryStore.allItems()
+            guard lifecycleEpoch == expectedEpoch else { return }
+            items = refreshedItems
+            let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await refreshSystemStats(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(
+                .info,
+                category: "AppViewModel",
+                "Regenerated \(regenerated.count) starter wallpaper(s)."
+            )
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await refreshLogs(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(kind: .success, message: "Regenerated \(regenerated.count) starter wallpapers.")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(.error, category: "AppViewModel", "Failed to regenerate starter pack: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await refreshLogs(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(kind: .error, message: "Could not regenerate starter pack: \(error.localizedDescription)")
+        }
+    }
+
+    func refreshSystemStats() async {
+        await refreshSystemStats(expectedEpoch: lifecycleEpoch)
+    }
+
+    private func refreshSystemStats(expectedEpoch: UInt64) async {
+        let sampled = await statsMonitor.sampleNow()
+        guard lifecycleEpoch == expectedEpoch else { return }
+        systemStats = sampled
+        onMenuBarStateChanged?()
+    }
+
+    func refreshLogs() async {
+        await refreshLogs(expectedEpoch: lifecycleEpoch)
+    }
+
+    private func refreshLogs(expectedEpoch: UInt64) async {
+        let loaded = await logger.readLogs()
+        guard lifecycleEpoch == expectedEpoch else { return }
+        logText = loaded
+    }
+
+    func clearLogs() async {
+        let expectedEpoch = lifecycleEpoch
+        do {
+            try await logger.clearLogs()
+            guard lifecycleEpoch == expectedEpoch else { return }
+            logText = ""
+            showToast(kind: .info, message: "Cleared application logs.")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(.error, category: "AppViewModel", "Failed to clear logs: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(kind: .error, message: "Could not clear logs: \(error.localizedDescription)")
+        }
+    }
+
+    func refreshLoginItemStatus() {
+        loginItemStatus = loginItemController.status()
+        onMenuBarStateChanged?()
+    }
+
+    func setStartOnLogin(_ enabled: Bool) async {
+        let expectedEpoch = lifecycleEpoch
+        do {
+            let updatedStatus = try loginItemController.setEnabled(enabled)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            loginItemStatus = updatedStatus
+            onMenuBarStateChanged?()
+
+            switch updatedStatus {
+            case .enabled:
+                showToast(kind: .success, message: "WallspaceLocal will launch at login.")
+            case .disabled:
+                showToast(kind: .info, message: "Launch at Login disabled.")
+            case .requiresApproval:
+                showToast(
+                    kind: .warning,
+                    message: "Launch at Login requires approval in System Settings > General > Login Items."
+                )
+            case .unavailable(let reason):
+                let message = reason.isEmpty ? "Launch at Login is unavailable." : reason
+                showToast(kind: .warning, message: message)
+            }
+        } catch let loginError as LoginItemError {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            loginItemStatus = loginItemController.status()
+            onMenuBarStateChanged?()
+            await logger.log(.warning, category: "AppViewModel", "Launch at Login update failed: \(loginError.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await refreshLogs(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            switch loginError {
+            case .unavailable(let message):
+                showToast(kind: .warning, message: message)
+            case .registrationFailed(let message):
+                showToast(kind: .error, message: message)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            loginItemStatus = loginItemController.status()
+            onMenuBarStateChanged?()
+            await logger.log(.error, category: "AppViewModel", "Launch at Login update failed: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await refreshLogs(expectedEpoch: expectedEpoch)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            showToast(kind: .error, message: "Could not update Launch at Login: \(error.localizedDescription)")
+        }
     }
 
     func createPlaylist(
@@ -1605,6 +2342,58 @@ final class AppViewModel {
     fileprivate func handleAutomationStatusSnapshot(_ snapshot: AutomationStatusSnapshot, expectedEpoch: UInt64) {
         guard lifecycleEpoch == expectedEpoch else { return }
         applyAutomationSnapshot(snapshot)
+        if isBootstrapped {
+            onMenuBarStateChanged?()
+        }
+    }
+
+    fileprivate func handleAutoPauseState(_ snapshot: AutoPauseStateSnapshot, expectedEpoch: UInt64) async {
+        guard lifecycleEpoch == expectedEpoch else { return }
+
+        engine.setPaused(snapshot.isEffectivelyPausedAll, forDisplay: nil)
+        let allTrackedDisplays = lastFullscreenPausedDisplays.union(snapshot.fullscreenAutoPausedDisplays)
+        for displayID in allTrackedDisplays {
+            engine.setPaused(snapshot.fullscreenAutoPausedDisplays.contains(displayID), forDisplay: displayID)
+        }
+        lastFullscreenPausedDisplays = snapshot.fullscreenAutoPausedDisplays
+
+        autoPauseSettings = snapshot.settings
+        autoPauseSnapshot = snapshot
+
+        if isAutomationArbiterRunning {
+            let arbiterSnapshot = await automationArbiter.setAutoPausePausedPlaylists(snapshot.shouldPausePlaylists)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            activePlaylistSlots = arbiterSnapshot.activeSlots
+        }
+        onMenuBarStateChanged?()
+    }
+
+    private func applyStateDocument(_ state: AppStateDocument) {
+        watchedFolders = state.watchedFolders
+        recentsIDs = state.recentsIDs
+        playbackSpeed = state.playbackSpeed
+        perMonitorOverrides = state.perMonitorOverrides
+        autoPauseSettings = state.autoPause
+        preferOriginalQuality = state.preferOriginalQuality
+        syncStaticDesktopImage = state.syncStaticDesktopImage
+        showMenuBarIcon = state.showMenuBarIcon
+        keepRunningInMenuBar = state.keepRunningInMenuBar
+        cacheAutoClearIntervalDays = state.cacheAutoClearIntervalDays
+        lastCacheAutoClearAt = state.lastCacheAutoClearAt
+        dayNightConfig = state.dayNight
+        lightDarkConfig = state.lightDark
+    }
+
+    private func resetPR5State() {
+        autoPauseSettings = .default
+        autoPauseSnapshot = AutoPauseCoordinator.evaluateSnapshot(
+            settings: .default,
+            userPausedAll: false,
+            powerStatus: .acDesktop,
+            rawFullscreenDisplays: []
+        )
+        perMonitorOverrides = [:]
+        isRegeneratingStarters = false
     }
 
     private func applyAutomationSnapshot(_ snapshot: AutomationStatusSnapshot) {
@@ -1689,9 +2478,7 @@ final class AppViewModel {
 
         items = loadedItems
         customCategories = loadedCustomCategories
-        watchedFolders = state.watchedFolders
-        recentsIDs = state.recentsIDs
-        playbackSpeed = state.playbackSpeed
+        applyStateDocument(state)
         activeAssignments = engine.activeAssignments
         activeLockScreenWallpaperID = lockScreenID
 
@@ -1712,6 +2499,7 @@ final class AppViewModel {
         if activeLockScreenOnlyPlaylistID == nil && playlistsDoc.activeLockScreenOnlyPlaylistID != nil {
             activeLockScreenOnlyPlaylistID = playlistsDoc.activeLockScreenOnlyPlaylistID
         }
+        onMenuBarStateChanged?()
     }
 
     private func updateFolderWatcher() {

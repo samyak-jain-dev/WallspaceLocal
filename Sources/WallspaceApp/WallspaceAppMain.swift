@@ -23,6 +23,9 @@ struct WallspaceAppMain: App {
                     Task {
                         await ImportPanelCoordinator.presentImportFilesPanel(using: viewModel)
                     }
+                },
+                onOpenSettings: {
+                    appDelegate.revealOrOpenSettingsWindow()
                 }
             )
             .frame(minWidth: 900, minHeight: 620)
@@ -31,6 +34,9 @@ struct WallspaceAppMain: App {
                 appDelegate.openMainWindowHandler = {
                     openWindow(id: "main")
                 }
+                appDelegate.openSettingsWindowHandler = {
+                    openWindow(id: "settings")
+                }
                 appDelegate.attach(viewModel: viewModel)
             }
         }
@@ -38,6 +44,13 @@ struct WallspaceAppMain: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1240, height: 820)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings...") {
+                    appDelegate.revealOrOpenSettingsWindow()
+                }
+                .keyboardShortcut(",", modifiers: [.command])
+            }
+
             CommandGroup(replacing: .newItem) {
                 ImportCommandButton(viewModel: viewModel)
             }
@@ -80,6 +93,22 @@ struct WallspaceAppMain: App {
                 .keyboardShortcut("5", modifiers: [.command])
             }
         }
+
+        Window("Settings", id: "settings") {
+            SettingsView(viewModel: viewModel)
+                .frame(minWidth: 680, minHeight: 500)
+                .preferredColorScheme(.dark)
+                .onAppear {
+                    appDelegate.openMainWindowHandler = {
+                        openWindow(id: "main")
+                    }
+                    appDelegate.openSettingsWindowHandler = {
+                        openWindow(id: "settings")
+                    }
+                    appDelegate.attach(viewModel: viewModel)
+                }
+        }
+        .defaultSize(width: 760, height: 580)
     }
 
     @MainActor

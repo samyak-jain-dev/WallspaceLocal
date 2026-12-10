@@ -79,7 +79,10 @@ public actor AutomationArbiter {
         self.logger = logger
     }
 
-    public func start(applyHandler: any AutomationApplyHandling) async {
+    public func start(
+        applyHandler: any AutomationApplyHandling,
+        initialPausedByAutoPause: Bool = false
+    ) async {
         await acquireOperationLock()
         defer { releaseOperationLock() }
 
@@ -89,7 +92,7 @@ public actor AutomationArbiter {
         arbiterEpoch &+= 1
         let expectedEpoch = arbiterEpoch
         self.applyHandler = applyHandler
-        self.isPausedByAutoPause = false
+        self.isPausedByAutoPause = initialPausedByAutoPause
 
         let loadedState = await stateStore.currentState()
         let _ = await playlistsStore.currentDocument()
@@ -359,6 +362,10 @@ public actor AutomationArbiter {
     public func setAutoPausePausedPlaylists(_ paused: Bool) async -> AutomationStatusSnapshot {
         await acquireOperationLock()
         defer { releaseOperationLock() }
+
+        guard applyHandler != nil else {
+            return await buildStatusSnapshot()
+        }
 
         transitionDepth += 1
         defer { transitionDepth -= 1 }

@@ -15,6 +15,29 @@ public struct CacheManager: Sendable {
         return total
     }
 
+    public func shouldAutoClear(
+        intervalDays: Int,
+        lastClearedAt: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        guard intervalDays > 0, let lastClearedAt else {
+            return false
+        }
+        return now.timeIntervalSince(lastClearedAt) >= TimeInterval(intervalDays) * 86_400
+    }
+
+    public func clearCachesIfDue(
+        intervalDays: Int,
+        lastClearedAt: Date?,
+        now: Date = Date()
+    ) throws -> Bool {
+        guard shouldAutoClear(intervalDays: intervalDays, lastClearedAt: lastClearedAt, now: now) else {
+            return false
+        }
+        try clearCaches()
+        return true
+    }
+
     public func clearCaches() throws {
         let fileManager = FileManager.default
         for directory in cacheDirectories {

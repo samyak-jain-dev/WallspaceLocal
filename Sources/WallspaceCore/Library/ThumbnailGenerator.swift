@@ -95,12 +95,12 @@ enum MediaImageIO {
         )
     }
 
-    static func commitTempFile(_ tempURL: URL, to destinationURL: URL) throws {
+    static func commitTempFile(_ tempURL: URL, to destinationURL: URL, overwrite: Bool = false) throws {
         let fileManager = FileManager.default
         if let attrs = try? fileManager.attributesOfItem(atPath: destinationURL.path) {
             let type = attrs[.type] as? FileAttributeType
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-            if type == .typeRegular, size > 0 {
+            if !overwrite, type == .typeRegular, size > 0 {
                 return
             }
             if type != .typeRegular {
@@ -114,7 +114,7 @@ enum MediaImageIO {
         do {
             try fileManager.moveItem(at: tempURL, to: destinationURL)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
-            if cachedFileExists(at: destinationURL) {
+            if !overwrite, cachedFileExists(at: destinationURL) {
                 return
             }
             if let attrs = try? fileManager.attributesOfItem(atPath: destinationURL.path),

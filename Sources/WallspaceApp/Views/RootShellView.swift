@@ -78,6 +78,7 @@ enum ImportPanelCoordinator {
 struct RootShellView: View {
     let viewModel: AppViewModel
     var onImportRequested: (() -> Void)? = nil
+    var onOpenSettings: (() -> Void)? = nil
 
     private var isAnyModalPresented: Bool {
         viewModel.isSearchOverlayPresented || viewModel.fullscreenItem != nil
@@ -184,6 +185,17 @@ struct RootShellView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .accessibilityLabel("Import Wallpapers")
                 .help("Import Wallpapers (Command+I)")
+
+                if let onOpenSettings {
+                    Button(action: onOpenSettings) {
+                        Image(systemName: "gearshape")
+                            .frame(width: 14, height: 14)
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel("Open Settings")
+                    .help("Settings (Command+,)")
+                }
             }
             .fixedSize(horizontal: true, vertical: false)
         }

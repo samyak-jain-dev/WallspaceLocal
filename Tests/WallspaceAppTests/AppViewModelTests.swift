@@ -132,6 +132,7 @@ private final class FakeWallpaperSurface: WallpaperSurfaceControlling {
     private(set) var currentContent: WallpaperSurfaceContent = .none
     private(set) var isPaused: Bool = false
     private(set) var desiredPlaybackRate: Float = 1.0
+    private(set) var displayVideoPausedHistory: [Bool] = []
 
     init(display: DisplayDescriptor) {
         self.displayID = display.displayID
@@ -151,6 +152,7 @@ private final class FakeWallpaperSurface: WallpaperSurfaceControlling {
     ) {
         desiredPlaybackRate = playbackRate
         isPaused = paused
+        displayVideoPausedHistory.append(paused)
         currentContent = .video(url)
     }
 
@@ -312,6 +314,243 @@ private final class TestAutomationSleeper: @unchecked Sendable {
         }
         lock.unlock()
         removed?.continuation.resume(throwing: CancellationError())
+    }
+}
+
+private final class FakeFullscreenMonitor: FullscreenMonitoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var occludedDisplays: Set<String>
+    private var handler: (@Sendable (Set<String>) -> Void)?
+    private var includeMaximizedFlags: [Bool] = []
+    private var startCalls = 0
+    private var stopCalls = 0
+
+    init(initialOccludedDisplays: Set<String> = []) {
+        self.occludedDisplays = initialOccludedDisplays
+    }
+
+    func currentOccludedDisplays(includeMaximized: Bool) -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        includeMaximizedFlags.append(includeMaximized)
+        return occludedDisplays
+    }
+
+    func start(includeMaximized: Bool, onChange: @escaping @Sendable (Set<String>) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        startCalls += 1
+        includeMaximizedFlags.append(includeMaximized)
+        handler = onChange
+    }
+
+    func setIncludeMaximized(_ includeMaximized: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        includeMaximizedFlags.append(includeMaximized)
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        stopCalls += 1
+        handler = nil
+    }
+
+    func emit(_ displays: Set<String>) {
+        let activeHandler: (@Sendable (Set<String>) -> Void)?
+        lock.lock()
+        occludedDisplays = displays
+        activeHandler = handler
+        lock.unlock()
+        activeHandler?(displays)
+    }
+
+    func recordedIncludeMaximizedFlags() -> [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return includeMaximizedFlags
+    }
+
+    func recordedStartCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return startCalls
+    }
+
+    func recordedStopCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopCalls
+    }
+
+    func isObserving() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler != nil
+    }
+}
+
+private final class FakePowerStateMonitor: PowerStateMonitoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: PowerStatusSnapshot
+    private var handler: (@Sendable (PowerStatusSnapshot) -> Void)?
+    private var startCalls = 0
+    private var stopCalls = 0
+
+    init(initialStatus: PowerStatusSnapshot = .acDesktop) {
+        self.status = initialStatus
+    }
+
+    func currentStatus() -> PowerStatusSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return status
+    }
+
+    func start(onChange: @escaping @Sendable (PowerStatusSnapshot) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        startCalls += 1
+        handler = onChange
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        stopCalls += 1
+        handler = nil
+    }
+
+    func emit(_ nextStatus: PowerStatusSnapshot) {
+        let activeHandler: (@Sendable (PowerStatusSnapshot) -> Void)?
+        lock.lock()
+        status = nextStatus
+        activeHandler = handler
+        lock.unlock()
+        activeHandler?(nextStatus)
+    }
+
+    func recordedStartCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return startCalls
+    }
+
+    func recordedStopCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopCalls
+    }
+
+    func isObserving() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler != nil
+    }
+}
+
+private actor FakeSystemStatsProvider: SystemStatsProviding {
+    private let cacheManager: CacheManager
+    private let nowProvider: @Sendable () -> Date
+    private var sampleCalls = 0
+
+    init(
+        cacheManager: CacheManager,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.cacheManager = cacheManager
+        self.nowProvider = now
+    }
+
+    func sampleNow() async -> SystemStatsSnapshot {
+        sampleCalls += 1
+        return SystemStatsSnapshot(
+            cpuPercent: Double(sampleCalls) * 1.5,
+            memoryMB: 128.0 + Double(sampleCalls),
+            cacheBytes: cacheManager.cacheSizeBytes(),
+            sampledAt: nowProvider()
+        )
+    }
+
+    func recordedSampleCount() -> Int {
+        sampleCalls
+    }
+}
+
+private final class FakeLoginItemController: LoginItemControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentStatus: LoginItemStatus
+    private var nextError: LoginItemError?
+    private var nextStatusOverride: LoginItemStatus?
+    private var setEnabledCalls: [Bool] = []
+
+    init(initialStatus: LoginItemStatus = .disabled) {
+        self.currentStatus = initialStatus
+    }
+
+    func status() -> LoginItemStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentStatus
+    }
+
+    func setEnabled(_ enabled: Bool) throws -> LoginItemStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        setEnabledCalls.append(enabled)
+        if let error = nextError {
+            nextError = nil
+            throw error
+        }
+        if let overrideStatus = nextStatusOverride {
+            nextStatusOverride = nil
+            currentStatus = overrideStatus
+            return overrideStatus
+        }
+        currentStatus = enabled ? .enabled : .disabled
+        return currentStatus
+    }
+
+    func setNextStatusOverride(_ status: LoginItemStatus?) {
+        lock.lock()
+        defer { lock.unlock() }
+        nextStatusOverride = status
+    }
+
+    func setNextError(_ error: LoginItemError?) {
+        lock.lock()
+        defer { lock.unlock() }
+        nextError = error
+    }
+
+    func setExternalStatus(_ status: LoginItemStatus) {
+        lock.lock()
+        defer { lock.unlock() }
+        currentStatus = status
+    }
+
+    func recordedSetEnabledCalls() -> [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return setEnabledCalls
+    }
+}
+
+private final class SurfaceRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var surfaces: [String: FakeWallpaperSurface] = [:]
+
+    func register(_ surface: FakeWallpaperSurface, for displayID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        surfaces[displayID] = surface
+    }
+
+    func surface(for displayID: String) -> FakeWallpaperSurface? {
+        lock.lock()
+        defer { lock.unlock() }
+        return surfaces[displayID]
     }
 }
 
@@ -964,7 +1203,7 @@ struct AppViewModelTests {
         let applyAURL = try #require(URL(string: "wallspace-local://apply/\(seededA.id.uuidString)"))
         let applyBURL = try #require(URL(string: "wallspace-local://apply/\(seededB.id.uuidString)"))
 
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(enableLiveStatusItem: false)
         delegate.application(NSApplication.shared, open: [openAURL])
         #expect(delegate.pendingOpenURLCount == 1)
         #expect(!delegate.hasActiveDeepLinkTask)
@@ -1757,5 +1996,1227 @@ struct AppViewModelTests {
         }
 
         await vm.shutdownAndWait()
+    }
+
+    private struct PR5Harness {
+        let baseURL: URL
+        let paths: StoragePaths
+        let logger: AppLogger
+        let stateStore: AppStateStore
+        let playlistsStore: PlaylistsStore
+        let libraryStore: LocalLibraryStore
+        let cacheManager: CacheManager
+        let engine: DesktopWallpaperEngine
+        let screenProvider: FakeScreenProvider
+        let imageApplier: FakeDesktopImageApplier
+        let surfaceRegistry: SurfaceRegistry
+        let clock: TestAppClock
+        let fullscreenMonitor: FakeFullscreenMonitor
+        let powerMonitor: FakePowerStateMonitor
+        let statsMonitor: FakeSystemStatsProvider
+        let loginItemController: FakeLoginItemController
+        let viewModel: AppViewModel
+    }
+
+    private func makePR5Harness(
+        initialDate: Date = Date(timeIntervalSince1970: 1_800_000_000),
+        initialOccludedDisplays: Set<String> = [],
+        initialPowerStatus: PowerStatusSnapshot = .acDesktop,
+        initialLoginStatus: LoginItemStatus = .disabled,
+        enableSystemMonitors: Bool = true
+    ) throws -> PR5Harness {
+        let baseURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WallspacePR5VMTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+        let paths = StoragePaths.temporary(baseURL: baseURL)
+        try paths.ensureDirectoriesExist()
+
+        let clock = TestAppClock(initialDate)
+        let wakeObserver = TestAppWakeObserver()
+        let appearanceObserver = TestAppAppearanceObserver(initialMode: .dark)
+        let sleeper = TestAutomationSleeper()
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let persistence = PersistenceStore(paths: paths, logger: logger)
+        let stateStore = AppStateStore(paths: paths, persistence: persistence)
+        let playlistsStore = PlaylistsStore(paths: paths, persistence: persistence)
+        let inspector = MediaMetadataInspector()
+        let libraryStore = LocalLibraryStore(
+            paths: paths,
+            persistence: persistence,
+            metadataProbe: inspector,
+            logger: logger
+        )
+        let collections = UserCollectionStores(stateStore: stateStore)
+        let thumbnailGenerator = ThumbnailGenerator(paths: paths)
+        let videoConverter = VideoConversionService(paths: paths, logger: logger)
+        let starterGenerator = StarterWallpaperGenerator(
+            paths: paths,
+            metadataProbe: inspector,
+            width: 320,
+            height: 180,
+            fps: 10,
+            durationSeconds: 0.2,
+            logger: logger
+        )
+        let imageApplier = FakeDesktopImageApplier()
+        let staticApplier = StaticWallpaperApplier(
+            thumbnailGenerator: thumbnailGenerator,
+            imageApplier: imageApplier,
+            logger: logger
+        )
+        let lockScreenBridge = LockScreenWallpaperBridge(
+            stateStore: stateStore,
+            staticApplier: staticApplier,
+            videoConverter: videoConverter,
+            logger: logger
+        )
+        let displays = [
+            DisplayDescriptor(
+                displayID: "1",
+                cgDisplayID: 1,
+                frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1040),
+                localizedName: "Studio Display",
+                isMain: true
+            ),
+            DisplayDescriptor(
+                displayID: "2",
+                cgDisplayID: 2,
+                frame: CGRect(x: 1920, y: 0, width: 1920, height: 1080),
+                visibleFrame: CGRect(x: 1920, y: 0, width: 1920, height: 1080),
+                localizedName: "Side Monitor",
+                isMain: false
+            )
+        ]
+        let screenProvider = FakeScreenProvider(displays: displays)
+        let monitorObserver = FakeMonitorObserver()
+        let surfaceRegistry = SurfaceRegistry()
+        let engine = DesktopWallpaperEngine(
+            stateStore: stateStore,
+            library: libraryStore,
+            thumbnailGenerator: thumbnailGenerator,
+            staticApplier: staticApplier,
+            lockScreenBridge: lockScreenBridge,
+            screenProvider: screenProvider,
+            monitorObserver: monitorObserver,
+            surfaceFactory: { display in
+                let surface = FakeWallpaperSurface(display: display)
+                surfaceRegistry.register(surface, for: display.displayID)
+                return surface
+            },
+            logger: logger
+        )
+        let playlistController = PlaylistPlaybackController(
+            playlistsStore: playlistsStore,
+            libraryStore: libraryStore,
+            sleep: { duration in try await sleeper.sleep(duration) },
+            logger: logger
+        )
+        let dayNightScheduler = DayNightScheduler(
+            now: { clock.now() },
+            wakeObserver: wakeObserver,
+            sleep: { duration in try await sleeper.sleep(duration) },
+            logger: logger
+        )
+        let lightDarkController = LightDarkController(
+            observer: appearanceObserver,
+            logger: logger
+        )
+        let automationArbiter = AutomationArbiter(
+            stateStore: stateStore,
+            playlistsStore: playlistsStore,
+            libraryStore: libraryStore,
+            playlistController: playlistController,
+            dayNightScheduler: dayNightScheduler,
+            lightDarkController: lightDarkController,
+            logger: logger
+        )
+        let cacheManager = CacheManager(paths: paths)
+        let autoPauseCoordinator = AutoPauseCoordinator()
+        let fullscreenMonitor = FakeFullscreenMonitor(initialOccludedDisplays: initialOccludedDisplays)
+        let powerMonitor = FakePowerStateMonitor(initialStatus: initialPowerStatus)
+        let statsMonitor = FakeSystemStatsProvider(cacheManager: cacheManager, now: { clock.now() })
+        let loginItemController = FakeLoginItemController(initialStatus: initialLoginStatus)
+
+        let viewModel = AppViewModel(
+            paths: paths,
+            persistence: persistence,
+            logger: logger,
+            stateStore: stateStore,
+            libraryStore: libraryStore,
+            collections: collections,
+            thumbnailGenerator: thumbnailGenerator,
+            videoConverter: videoConverter,
+            starterGenerator: starterGenerator,
+            staticApplier: staticApplier,
+            lockScreenBridge: lockScreenBridge,
+            screenProvider: screenProvider,
+            monitorObserver: monitorObserver,
+            engine: engine,
+            playlistsStore: playlistsStore,
+            playlistController: playlistController,
+            dayNightScheduler: dayNightScheduler,
+            lightDarkController: lightDarkController,
+            automationArbiter: automationArbiter,
+            cacheManager: cacheManager,
+            autoPauseCoordinator: autoPauseCoordinator,
+            fullscreenMonitor: fullscreenMonitor,
+            powerMonitor: powerMonitor,
+            statsMonitor: statsMonitor,
+            loginItemController: loginItemController,
+            enableFolderWatcher: false,
+            enableSystemMonitors: enableSystemMonitors,
+            now: { clock.now() }
+        )
+
+        return PR5Harness(
+            baseURL: baseURL,
+            paths: paths,
+            logger: logger,
+            stateStore: stateStore,
+            playlistsStore: playlistsStore,
+            libraryStore: libraryStore,
+            cacheManager: cacheManager,
+            engine: engine,
+            screenProvider: screenProvider,
+            imageApplier: imageApplier,
+            surfaceRegistry: surfaceRegistry,
+            clock: clock,
+            fullscreenMonitor: fullscreenMonitor,
+            powerMonitor: powerMonitor,
+            statsMonitor: statsMonitor,
+            loginItemController: loginItemController,
+            viewModel: viewModel
+        )
+    }
+
+    @Test("Auto-Pause integrates per-display fullscreen, power, playlist gating, user pause, and clean shutdown")
+    func testAutoPauseFullscreenPerDisplayPowerAndPlaylistSettingIntegration() async throws {
+        let harness = try makePR5Harness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let vm = harness.viewModel
+        var menuBarUpdateCount = 0
+        vm.onMenuBarStateChanged = {
+            menuBarUpdateCount += 1
+        }
+
+        await vm.bootstrap()
+        #expect(harness.fullscreenMonitor.recordedStartCount() == 1)
+        #expect(harness.powerMonitor.recordedStartCount() == 1)
+        #expect(harness.fullscreenMonitor.isObserving())
+        #expect(harness.powerMonitor.isObserving())
+        #expect(menuBarUpdateCount > 0)
+
+        let videos = vm.availableItems.filter { $0.mediaKind == .video }
+        #expect(videos.count >= 2)
+        let video1 = videos[0]
+        let video2 = videos[1]
+
+        let playlist = try #require(await vm.createPlaylist(
+            name: "Desktop Rotation",
+            wallpaperIDs: [video1.id, video2.id],
+            rotationInterval: .fifteenMinutes,
+            isShuffleEnabled: false
+        ))
+        await vm.activatePlaylist(playlist.id, for: .desktopOnly)
+        #expect(vm.primaryActivePlaylistSlot == .desktopOnly)
+        #expect(vm.primaryActivePlaylist?.id == playlist.id)
+        #expect(vm.currentPreviewWallpaperItem?.id == video1.id)
+        #expect(vm.activeAssignments["1"] == video1.id)
+        #expect(vm.activeAssignments["2"] == video1.id)
+        #expect(vm.activePauseSummaryLabel == "Playing")
+        #expect(!vm.isUserPausedAll)
+        #expect(!vm.isEffectivelyPausedAll)
+        #expect(!harness.engine.isDisplayEffectivelyPaused("1"))
+        #expect(!harness.engine.isDisplayEffectivelyPaused("2"))
+
+        let surface1 = try #require(harness.surfaceRegistry.surface(for: "1"))
+        let surface2 = try #require(harness.surfaceRegistry.surface(for: "2"))
+        #expect(!surface1.isPaused)
+        #expect(!surface2.isPaused)
+
+        // Fullscreen on display "1" pauses ONLY display "1" while "2" keeps playing and playlist keeps rotating.
+        harness.fullscreenMonitor.emit(["1"])
+        let pausedDisplay1 = await waitUntil {
+            vm.autoPauseSnapshot.fullscreenAutoPausedDisplays == ["1"]
+                && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false
+        }
+        #expect(pausedDisplay1)
+        #expect(vm.autoPauseSnapshot.isDisplayPaused("1"))
+        #expect(!vm.autoPauseSnapshot.isDisplayPaused("2"))
+        #expect(!vm.isEffectivelyPausedAll)
+        #expect(harness.engine.isDisplayEffectivelyPaused("1"))
+        #expect(!harness.engine.isDisplayEffectivelyPaused("2"))
+        #expect(surface1.isPaused)
+        #expect(!surface2.isPaused)
+        #expect(vm.activePauseSummaryLabel == "Fullscreen app on 1 display")
+        #expect(!vm.autoPauseSnapshot.shouldPausePlaylists)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isEffectivelyRotatingDesktop == true)
+
+        await vm.stepMenuBarNext()
+        #expect(vm.activeAssignments["1"] == video2.id)
+        #expect(vm.activeAssignments["2"] == video2.id)
+        #expect(surface1.isPaused)
+        #expect(!surface2.isPaused)
+
+        // Enabling pausePlaylistsOnAutoPause pauses playlist rotation and updates maximized flag on monitor.
+        var updatedSettings = vm.autoPauseSettings
+        updatedSettings.pausePlaylistsOnAutoPause = true
+        updatedSettings.pauseOnMaximizedWindow = true
+        await vm.updateAutoPauseSettings(updatedSettings)
+        #expect(vm.autoPauseSettings == updatedSettings)
+        #expect(harness.fullscreenMonitor.recordedIncludeMaximizedFlags().last == true)
+        #expect(vm.autoPauseSnapshot.shouldPausePlaylists)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == true)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isEffectivelyRotatingDesktop == false)
+
+        // Exiting fullscreen unpauses display "1" and resumes playlist rotation.
+        harness.fullscreenMonitor.emit([])
+        let clearedFullscreen = await waitUntil {
+            vm.autoPauseSnapshot.fullscreenAutoPausedDisplays.isEmpty
+                && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false
+        }
+        #expect(clearedFullscreen)
+        #expect(!harness.engine.isDisplayEffectivelyPaused("1"))
+        #expect(!harness.engine.isDisplayEffectivelyPaused("2"))
+        #expect(!surface1.isPaused)
+        #expect(!surface2.isPaused)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false)
+        #expect(vm.activePauseSummaryLabel == "Playing")
+
+        // Low Power Mode + 15% battery triggers global power auto-pause on all displays and pauses playlists.
+        harness.powerMonitor.emit(PowerStatusSnapshot(isLowPowerModeEnabled: true, isOnBattery: true, batteryPercent: 15))
+        let powerPaused = await waitUntil {
+            vm.autoPauseSnapshot.powerAutoPausedAll
+                && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == true
+        }
+        #expect(powerPaused)
+        #expect(vm.isEffectivelyPausedAll)
+        #expect(harness.engine.isDisplayEffectivelyPaused("1"))
+        #expect(harness.engine.isDisplayEffectivelyPaused("2"))
+        #expect(surface1.isPaused)
+        #expect(surface2.isPaused)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == true)
+        #expect(vm.activePauseSummaryLabel.contains("Low Power Mode active"))
+        #expect(vm.activePauseSummaryLabel.contains("Battery at 15%"))
+
+        // Returning to AC clears power pause.
+        harness.powerMonitor.emit(.acDesktop)
+        let powerCleared = await waitUntil {
+            !vm.autoPauseSnapshot.powerAutoPausedAll
+                && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false
+        }
+        #expect(powerCleared)
+        #expect(!vm.isEffectivelyPausedAll)
+        #expect(!surface1.isPaused)
+        #expect(!surface2.isPaused)
+
+        // User Play/Pause toggles userPausedAll without pausing playlists.
+        await vm.toggleUserPause()
+        #expect(vm.isUserPausedAll)
+        #expect(vm.isEffectivelyPausedAll)
+        #expect(harness.engine.isDisplayEffectivelyPaused("1"))
+        #expect(harness.engine.isDisplayEffectivelyPaused("2"))
+        #expect(surface1.isPaused)
+        #expect(surface2.isPaused)
+        #expect(!vm.autoPauseSnapshot.shouldPausePlaylists)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false)
+        #expect(vm.activePauseSummaryLabel == "Paused by user")
+
+        await vm.toggleUserPause()
+        #expect(!vm.isUserPausedAll)
+        #expect(!vm.isEffectivelyPausedAll)
+        #expect(!surface1.isPaused)
+        #expect(!surface2.isPaused)
+        #expect(vm.activePauseSummaryLabel == "Playing")
+
+        await vm.setUserPausedAll(true)
+        #expect(vm.isUserPausedAll)
+        #expect(vm.isEffectivelyPausedAll)
+        await vm.setUserPausedAll(false)
+        #expect(!vm.isUserPausedAll)
+
+        // Shutdown stops monitors, coordinator, and engine pause flags cleanly.
+        await vm.shutdownAndWait()
+        #expect(!harness.fullscreenMonitor.isObserving())
+        #expect(!harness.powerMonitor.isObserving())
+        #expect(harness.fullscreenMonitor.recordedStopCount() >= 1)
+        #expect(harness.powerMonitor.recordedStopCount() >= 1)
+        #expect(!vm.isBootstrapped)
+        #expect(!vm.isUserPausedAll)
+        #expect(!vm.isEffectivelyPausedAll)
+        #expect(vm.autoPauseSnapshot.fullscreenAutoPausedDisplays.isEmpty)
+        #expect(!harness.engine.isGlobalPaused)
+        #expect(harness.engine.pausedDisplayIDs.isEmpty)
+    }
+
+    @Test("Storage cache auto-clear, clearDiskCache, clearRAM, regenerateStarterPack, stats, logs, and login item")
+    func testStorageCacheAutoClearClearCacheClearRAMRegenerateStartersAndLogs() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let harness = try makePR5Harness(initialDate: baseDate, initialLoginStatus: .disabled)
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let vm = harness.viewModel
+        #expect(vm.appSupportDirectoryURL == harness.paths.appSupportDirectory)
+        #expect(vm.cachesDirectoryURL == harness.paths.cachesDirectory)
+        #expect(vm.logFileURL == harness.paths.logFileURL)
+
+        // Seed cached thumbnail, imported media copy, log line, and 8-day-old cache auto-clear state.
+        let seededThumb = harness.paths.thumbnailsDirectory.appendingPathComponent("stale_thumb.jpg", isDirectory: false)
+        let seededStatic = harness.paths.staticFramesDirectory.appendingPathComponent("stale_frame.png", isDirectory: false)
+        let seededLock = harness.paths.preparedLockScreenDirectory.appendingPathComponent("stale_lock.mov", isDirectory: false)
+        try Data(repeating: 0x11, count: 2048).write(to: seededThumb)
+        try Data(repeating: 0x22, count: 1024).write(to: seededStatic)
+        try Data(repeating: 0x33, count: 512).write(to: seededLock)
+
+        let sourcePNG = harness.baseURL.appendingPathComponent("ImportSource/calm_ocean.png", isDirectory: false)
+        try AppTestFixtures.createSamplePNG(at: sourcePNG)
+        let importedItem = try await harness.libraryStore.importCopy(from: sourcePNG, category: "Minimal")
+        await harness.logger.log(.info, category: "SeedTest", "Initial seeded log line")
+
+        let eightDaysAgo = baseDate.addingTimeInterval(-(8 * 86_400))
+        // With nil baseline and interval > 0, bootstrap records baseline timestamp without wiping existing caches.
+        _ = try await harness.stateStore.update { state in
+            state.cacheAutoClearIntervalDays = 7
+            state.lastCacheAutoClearAt = nil
+        }
+        let baselineThumb = harness.paths.thumbnailsDirectory.appendingPathComponent("baseline_kept.jpg", isDirectory: false)
+        try Data(repeating: 0x05, count: 128).write(to: baselineThumb)
+        let baselineDate = baseDate.addingTimeInterval(-3600)
+        harness.clock.set(baselineDate)
+        await vm.bootstrap()
+        #expect(FileManager.default.fileExists(atPath: baselineThumb.path))
+        #expect(vm.lastCacheAutoClearAt == baselineDate)
+        await vm.shutdownAndWait()
+
+        harness.clock.set(baseDate)
+        _ = try await harness.stateStore.update { state in
+            state.cacheAutoClearIntervalDays = 7
+            state.lastCacheAutoClearAt = eightDaysAgo
+        }
+
+        await vm.bootstrap()
+        #expect(!FileManager.default.fileExists(atPath: seededThumb.path))
+        #expect(!FileManager.default.fileExists(atPath: seededStatic.path))
+        #expect(!FileManager.default.fileExists(atPath: seededLock.path))
+        #expect(FileManager.default.fileExists(atPath: importedItem.filePath))
+        #expect(vm.items.contains(where: { $0.id == importedItem.id }))
+        #expect(vm.items.filter { $0.sourceKind == .starter }.count == 6)
+        #expect(vm.cacheAutoClearIntervalDays == 7)
+        #expect(vm.lastCacheAutoClearAt == baseDate)
+        let persistedAfterBootstrap = await harness.stateStore.currentState()
+        #expect(persistedAfterBootstrap.lastCacheAutoClearAt == baseDate)
+        #expect(vm.systemStats.cacheBytes == 0)
+        #expect(vm.systemStats.memoryMB > 0)
+        #expect(vm.loginItemStatus == .disabled)
+        #expect(vm.logText.contains("Initial seeded log line"))
+
+        // Populate cache and test refreshSystemStats + clearDiskCache.
+        let manualThumb = harness.paths.thumbnailsDirectory.appendingPathComponent("manual_thumb.jpg", isDirectory: false)
+        try Data(repeating: 0x44, count: 4096).write(to: manualThumb)
+        await vm.refreshSystemStats()
+        #expect(vm.systemStats.cacheBytes == 4096)
+
+        let laterDate = baseDate.addingTimeInterval(3600)
+        harness.clock.set(laterDate)
+        await vm.clearDiskCache()
+        #expect(!FileManager.default.fileExists(atPath: manualThumb.path))
+        #expect(FileManager.default.fileExists(atPath: importedItem.filePath))
+        #expect(vm.systemStats.cacheBytes == 0)
+        #expect(vm.lastCacheAutoClearAt == laterDate)
+        #expect(vm.activeToast?.kind == .success)
+        #expect(vm.activeToast?.message.contains("preserved") == true)
+
+        // Apply imported item, then test clearRAM.
+        await vm.apply(importedItem, target: .allDisplays)
+        await vm.clearRAM()
+        #expect(vm.activeToast?.kind == .info)
+        #expect(vm.activeAssignments["1"] == importedItem.id)
+        #expect(vm.logText.contains("Cleared in-memory"))
+
+        // Corrupt a starter file and verify regenerateStarterPack replaces it cleanly.
+        let starterItem = try #require(vm.availableItems.first { $0.sourceKind == .starter })
+        let dummyData = Data("corrupted-starter-bytes".utf8)
+        try dummyData.write(to: URL(fileURLWithPath: starterItem.filePath))
+        await vm.regenerateStarterPack()
+        #expect(!vm.isRegeneratingStarters)
+        #expect(vm.activeToast?.kind == .success)
+        let regeneratedData = try Data(contentsOf: URL(fileURLWithPath: starterItem.filePath))
+        #expect(regeneratedData != dummyData)
+        #expect(regeneratedData.count > dummyData.count)
+        #expect(vm.availableItems.count == 7)
+
+        // Logs refresh and clear.
+        await harness.logger.log(.warning, category: "StorageAudit", "Fresh diagnostic warning")
+        await vm.refreshLogs()
+        #expect(vm.logText.contains("Fresh diagnostic warning"))
+        await vm.clearLogs()
+        #expect(vm.logText.isEmpty)
+        #expect(await harness.logger.readLogs().isEmpty)
+
+        // Login item status + toggles (enabled, disabled, requiresApproval, unavailable, registrationFailed).
+        await vm.setStartOnLogin(true)
+        #expect(vm.loginItemStatus == .enabled)
+        #expect(vm.activeToast?.kind == .success)
+
+        await vm.setStartOnLogin(false)
+        #expect(vm.loginItemStatus == .disabled)
+        #expect(vm.activeToast?.kind == .info)
+
+        harness.loginItemController.setNextStatusOverride(.requiresApproval)
+        await vm.setStartOnLogin(true)
+        #expect(vm.loginItemStatus == .requiresApproval)
+        #expect(vm.activeToast?.kind == .warning)
+
+        harness.loginItemController.setNextError(.unavailable("Requires .app bundle"))
+        await vm.setStartOnLogin(true)
+        #expect(vm.activeToast?.kind == .warning)
+
+        harness.loginItemController.setNextError(.registrationFailed("Denied by policy"))
+        await vm.setStartOnLogin(true)
+        #expect(vm.activeToast?.kind == .error)
+
+        harness.loginItemController.setExternalStatus(.enabled)
+        vm.refreshLoginItemStatus()
+        #expect(vm.loginItemStatus == .enabled)
+        #expect(harness.loginItemController.recordedSetEnabledCalls().count == 5)
+
+        await vm.shutdownAndWait()
+    }
+
+    @Test("Playback and Menu Bar preferences, per-monitor pin clear, reapply, and menu bar playlist controls")
+    func testPlaybackAndMenuBarPreferencesAndPerMonitorPinClear() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let harness = try makePR5Harness(initialDate: baseDate, enableSystemMonitors: false)
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let vm = harness.viewModel
+        var menuBarUpdateCount = 0
+        vm.onMenuBarStateChanged = {
+            menuBarUpdateCount += 1
+        }
+
+        await vm.bootstrap()
+        #expect(vm.preferOriginalQuality)
+        #expect(vm.syncStaticDesktopImage)
+        #expect(vm.showMenuBarIcon)
+        #expect(vm.keepRunningInMenuBar)
+        #expect(vm.perMonitorOverrides.isEmpty)
+        #expect(vm.cacheAutoClearIntervalDays == 0)
+        #expect(vm.lastCacheAutoClearAt == nil)
+        #expect(vm.primaryActivePlaylistSlot == nil)
+        #expect(vm.primaryActivePlaylist == nil)
+
+        // Negative auto-clear days clamps to 0 without baseline; positive interval sets baseline from nil.
+        await vm.setCacheAutoClearIntervalDays(-3)
+        #expect(vm.cacheAutoClearIntervalDays == 0)
+        #expect(vm.lastCacheAutoClearAt == nil)
+
+        await vm.setCacheAutoClearIntervalDays(14)
+        #expect(vm.cacheAutoClearIntervalDays == 14)
+        #expect(vm.lastCacheAutoClearAt == baseDate)
+
+        // Preferences persist cleanly and notify menu bar hook.
+        let countBeforeMenuBarPrefs = menuBarUpdateCount
+        await vm.setPreferOriginalQuality(false)
+        await vm.setShowMenuBarIcon(false)
+        await vm.setKeepRunningInMenuBar(false)
+        #expect(!vm.preferOriginalQuality)
+        #expect(!vm.showMenuBarIcon)
+        #expect(!vm.keepRunningInMenuBar)
+        #expect(menuBarUpdateCount >= countBeforeMenuBarPrefs + 2)
+
+        let persistedPrefs = await harness.stateStore.currentState()
+        #expect(!persistedPrefs.preferOriginalQuality)
+        #expect(!persistedPrefs.showMenuBarIcon)
+        #expect(!persistedPrefs.keepRunningInMenuBar)
+        #expect(persistedPrefs.cacheAutoClearIntervalDays == 14)
+        #expect(persistedPrefs.lastCacheAutoClearAt == baseDate)
+
+        let items = vm.availableItems
+        let wallA = try #require(items.first)
+        let wallB = try #require(items.dropFirst().first)
+        let wallC = try #require(items.dropFirst(2).first)
+
+        // Disabling syncStaticDesktopImage skips static desktop sync; re-enabling catches up via reapplyAll().
+        await vm.setSyncStaticDesktopImage(false)
+        #expect(!vm.syncStaticDesktopImage)
+        harness.imageApplier.reset()
+        await vm.apply(wallA, target: .allDisplays)
+        #expect(harness.imageApplier.calls().isEmpty)
+
+        await vm.setSyncStaticDesktopImage(true)
+        #expect(vm.syncStaticDesktopImage)
+        #expect(!harness.imageApplier.calls().isEmpty)
+
+        // Per-monitor override + clearPerMonitorOverride(for:) restores global wallpaper on display "2".
+        await vm.apply(wallB, target: .display("2"))
+        #expect(vm.perMonitorOverrides["2"] == wallB.id)
+        #expect(vm.activeAssignments["1"] == wallA.id)
+        #expect(vm.activeAssignments["2"] == wallB.id)
+        #expect(vm.currentPreviewWallpaperItem?.id == wallA.id)
+
+        await vm.clearPerMonitorOverride(for: "2")
+        #expect(vm.perMonitorOverrides.isEmpty)
+        #expect(vm.activeAssignments["1"] == wallA.id)
+        #expect(vm.activeAssignments["2"] == wallA.id)
+        #expect(vm.activeToast?.kind == .info)
+
+        // Reapply current wallpaper syncs cleanly.
+        harness.imageApplier.reset()
+        await vm.reapplyCurrentWallpaper()
+        #expect(!harness.imageApplier.calls().isEmpty)
+        #expect(vm.activeToast?.kind == .info)
+
+        // Menu bar playlist actions show informative toast when no playlist is active.
+        await vm.stepMenuBarNext()
+        #expect(vm.activeToast?.kind == .info)
+        await vm.stepMenuBarPrevious()
+        #expect(vm.activeToast?.kind == .info)
+        await vm.toggleMenuBarShuffle()
+        #expect(vm.activeToast?.kind == .info)
+
+        // With active combined playlist, menu bar actions step forward/back and toggle shuffle.
+        let playlist = try #require(await vm.createPlaylist(
+            name: "Menu Bar Mix",
+            wallpaperIDs: [wallA.id, wallB.id, wallC.id],
+            rotationInterval: .thirtyMinutes,
+            isShuffleEnabled: false
+        ))
+        await vm.activatePlaylist(playlist.id, for: .combined)
+        #expect(vm.primaryActivePlaylistSlot == .combined)
+        #expect(vm.primaryActivePlaylist?.id == playlist.id)
+        #expect(vm.activeAssignments["1"] == wallA.id)
+
+        await vm.stepMenuBarNext()
+        #expect(vm.activeAssignments["1"] == wallB.id)
+        #expect(vm.activeLockScreenWallpaperID == wallB.id)
+
+        await vm.stepMenuBarPrevious()
+        #expect(vm.activeAssignments["1"] == wallA.id)
+        #expect(vm.activeLockScreenWallpaperID == wallA.id)
+
+        await vm.toggleMenuBarShuffle()
+        #expect(vm.primaryActivePlaylist?.isShuffleEnabled == true)
+        #expect(vm.activeToast?.kind == .info)
+
+        await vm.toggleMenuBarShuffle()
+        #expect(vm.primaryActivePlaylist?.isShuffleEnabled == false)
+        #expect(vm.activeToast?.kind == .info)
+
+        await vm.shutdownAndWait()
+    }
+
+    @Test("MenuBarController builds menu, submenus, stats, thumbnail preview, and playlist controls cleanly")
+    func testMenuBarControllerBuildsMenuSubmenusStatsAndControlsCleanly() async throws {
+        let harness = try makePR5Harness(enableSystemMonitors: false)
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let vm = harness.viewModel
+        let seededCache = harness.paths.thumbnailsDirectory.appendingPathComponent("menu_stat_seed.jpg", isDirectory: false)
+        try Data(repeating: 0x3A, count: 4096).write(to: seededCache)
+
+        var openMainCount = 0
+        var openSettingsCount = 0
+        var quitCount = 0
+
+        let controller = MenuBarController(
+            viewModel: vm,
+            enableLiveStatusItem: false,
+            onOpenMainWindow: { openMainCount += 1 },
+            onOpenSettings: { openSettingsCount += 1 },
+            onQuit: { quitCount += 1 }
+        )
+        defer { controller.stop() }
+
+        controller.start()
+        #expect(!controller.isStatusItemVisible)
+        #expect(controller.thumbnailView.isShowingEmptyFallback)
+        #expect(!controller.controlsRowView.previousButton.isEnabled)
+        #expect(!controller.controlsRowView.nextButton.isEnabled)
+        #expect(!controller.controlsRowView.shuffleButton.isEnabled)
+        let emptyRecents = try #require(controller.menu.item(withTitle: "Recents")?.submenu)
+        #expect(emptyRecents.item(withTitle: "No Recent Wallpapers")?.isEnabled == false)
+        let emptyPlaylists = try #require(controller.menu.item(withTitle: "Playlists")?.submenu)
+        #expect(emptyPlaylists.item(withTitle: "No Playlists Yet")?.isEnabled == false)
+
+        await vm.bootstrap()
+        let videos = vm.availableItems.filter { $0.mediaKind == .video }
+        #expect(videos.count >= 2)
+        let video1 = videos[0]
+        let video2 = videos[1]
+
+        await vm.apply(video1, target: .allDisplays)
+        await vm.apply(video2, target: .allDisplays)
+
+        let activePlaylist = try #require(await vm.createPlaylist(
+            name: "Menu Focus Mix",
+            wallpaperIDs: [video1.id, video2.id],
+            rotationInterval: .fifteenMinutes,
+            isShuffleEnabled: false
+        ))
+        let idlePlaylist = try #require(await vm.createPlaylist(
+            name: "Evening Calm",
+            wallpaperIDs: [video2.id],
+            rotationInterval: .thirtyMinutes,
+            isShuffleEnabled: false
+        ))
+        await vm.activatePlaylist(activePlaylist.id, for: .combined)
+
+        controller.menuWillOpen(controller.menu)
+        await controller.waitForPendingActions()
+
+        let loadedThumb = await waitUntil {
+            controller.thumbnailView.hasLoadedArtwork
+        }
+        #expect(loadedThumb)
+
+        controller.thumbnailView.layoutSubtreeIfNeeded()
+        controller.controlsRowView.layoutSubtreeIfNeeded()
+        #expect(controller.thumbnailView.bounds.size == CGSize(width: 268, height: 156))
+        #expect(controller.controlsRowView.bounds.size == CGSize(width: 268, height: 48))
+        let expectedCardRect = controller.thumbnailView.bounds.insetBy(
+            dx: MenuBarStyle.horizontalInset,
+            dy: MenuBarStyle.verticalInset
+        )
+        #expect(controller.thumbnailView.trackingAreas.contains { area in
+            area.rect == expectedCardRect && area.options.contains(.inVisibleRect)
+        })
+
+        #expect(!controller.thumbnailView.isShowingEmptyFallback)
+        #expect(controller.thumbnailView.displayedTitleText == video1.title)
+        #expect(controller.thumbnailView.displayedMetadataText.contains(video1.category))
+        #expect(controller.thumbnailView.displayedMetadataText.contains("Live"))
+        #expect(controller.thumbnailView.displayedStatusText == "Playing")
+
+        let controls = controller.controlsRowView
+        let controlButtons = [
+            controls.reapplyButton,
+            controls.previousButton,
+            controls.playPauseButton,
+            controls.nextButton,
+            controls.shuffleButton
+        ]
+        for button in controlButtons {
+            #expect(!(button.accessibilityLabel() ?? "").isEmpty)
+            #expect(!(button.toolTip ?? "").isEmpty)
+        }
+        #expect(controls.reapplyButton.isEnabled)
+        #expect(controls.previousButton.isEnabled)
+        #expect(controls.playPauseButton.isEnabled)
+        #expect(controls.nextButton.isEnabled)
+        #expect(controls.shuffleButton.isEnabled)
+        #expect(!controls.shuffleButton.isToggledOn)
+
+        let recentsItem = try #require(controller.menu.item(withTitle: "Recents"))
+        let recentsSubmenu = try #require(recentsItem.submenu)
+        #expect(recentsSubmenu.items.contains { $0.title == video1.title })
+        #expect(recentsSubmenu.items.contains { $0.title == video2.title })
+
+        let playlistsItem = try #require(controller.menu.item(withTitle: "Playlists"))
+        let playlistsSubmenu = try #require(playlistsItem.submenu)
+        let activePlaylistMenuItem = try #require(
+            playlistsSubmenu.items.first { $0.title.contains(activePlaylist.name) }
+        )
+        #expect(activePlaylistMenuItem.title.contains("Combined"))
+        #expect(activePlaylistMenuItem.state == .on)
+
+        let idlePlaylistMenuItem = try #require(
+            playlistsSubmenu.items.first { $0.title == idlePlaylist.name }
+        )
+        #expect(idlePlaylistMenuItem.state == .off)
+
+        let managePlaylistsItem = try #require(playlistsSubmenu.item(withTitle: "Manage Playlists..."))
+        _ = managePlaylistsItem.target?.perform(managePlaylistsItem.action, with: managePlaylistsItem)
+        #expect(vm.selectedTab == .playlists)
+        #expect(openMainCount == 1)
+
+        let speedItem = try #require(controller.menu.item(withTitle: "Playback Speed"))
+        let speedSubmenu = try #require(speedItem.submenu)
+        #expect(speedSubmenu.items.count == PlaybackSpeed.allCases.count)
+        #expect(speedSubmenu.item(withTitle: PlaybackSpeed.normal.label)?.state == .on)
+
+        let fastSpeedItem = try #require(speedSubmenu.item(withTitle: PlaybackSpeed.onePointFive.label))
+        _ = fastSpeedItem.target?.perform(fastSpeedItem.action, with: fastSpeedItem)
+        await controller.waitForPendingActions()
+        #expect(vm.playbackSpeed == .onePointFive)
+
+        let disabledInfoTitles = controller.menu.items.filter { !$0.isEnabled && !$0.isSeparatorItem }.map(\.title)
+        #expect(disabledInfoTitles.contains { $0.hasPrefix("CPU: ") && $0.hasSuffix("%") })
+        #expect(disabledInfoTitles.contains { $0.hasPrefix("Memory: ") && $0.hasSuffix(" MB") })
+        #expect(disabledInfoTitles.contains { $0.hasPrefix("Disk Cache: ") })
+
+        let expectedDiskCacheTitle = "Disk Cache: \(WallspaceTheme.formatFileSize(vm.systemStats.cacheBytes))"
+        #expect(disabledInfoTitles.contains(expectedDiskCacheTitle))
+
+        controls.playPauseButton.performClick(nil)
+        await controller.waitForPendingActions()
+        controller.syncVisibility()
+        #expect(vm.isUserPausedAll)
+        #expect(controller.thumbnailView.displayedStatusText == "Paused by user")
+        #expect(controls.playPauseButton.accessibilityLabel() == "Resume Wallpaper Playback")
+
+        controls.shuffleButton.performClick(nil)
+        await controller.waitForPendingActions()
+        controller.syncVisibility()
+        #expect(vm.primaryActivePlaylist?.isShuffleEnabled == true)
+        #expect(controls.shuffleButton.isToggledOn)
+
+        controls.nextButton.performClick(nil)
+        await controller.waitForPendingActions()
+        controller.syncVisibility()
+        #expect(vm.activeAssignments["1"] == video2.id)
+        #expect(controller.thumbnailView.displayedTitleText == video2.title)
+
+        controller.thumbnailView.performActivation()
+        #expect(openMainCount == 2)
+        #expect(vm.fullscreenItemID == video2.id)
+
+        let loginMenuItem = try #require(controller.menu.item(withTitle: "Start on Login"))
+        #expect(loginMenuItem.state == .off)
+        _ = loginMenuItem.target?.perform(loginMenuItem.action, with: loginMenuItem)
+        await controller.waitForPendingActions()
+        controller.syncVisibility()
+        #expect(vm.loginItemStatus.isEnabled)
+        #expect(controller.menu.item(withTitle: "Start on Login")?.state == .on)
+
+        let video2ThumbSettled = await waitUntil {
+            !controller.thumbnailView.hasPendingLoad
+        }
+        #expect(video2ThumbSettled)
+
+        let clearCacheItem = try #require(controller.menu.item(withTitle: "Clear Cache"))
+        _ = clearCacheItem.target?.perform(clearCacheItem.action, with: clearCacheItem)
+        await controller.waitForPendingActions()
+        #expect(vm.systemStats.cacheBytes == 0)
+
+        let openItem = try #require(controller.menu.item(withTitle: "Open WallspaceLocal"))
+        _ = openItem.target?.perform(openItem.action, with: openItem)
+        #expect(openMainCount == 3)
+
+        let settingsItem = try #require(controller.menu.item(withTitle: "Settings..."))
+        #expect(settingsItem.keyEquivalent == ",")
+        _ = settingsItem.target?.perform(settingsItem.action, with: settingsItem)
+        #expect(openSettingsCount == 1)
+
+        let quitItem = try #require(controller.menu.item(withTitle: "Quit WallspaceLocal"))
+        #expect(quitItem.keyEquivalent == "q")
+        _ = quitItem.target?.perform(quitItem.action, with: quitItem)
+        #expect(quitCount == 1)
+
+        controller.menuDidClose(controller.menu)
+        #expect(!controller.thumbnailView.hasPendingLoad)
+
+        // Wallpaper active solely on Lock Screen shows checked state in Recents submenu.
+        let lockOnlyItem = try #require(videos.dropFirst(2).first)
+        await vm.apply(lockOnlyItem, target: .lockScreen)
+        controller.rebuildMenu()
+        let lockRecentsSubmenu = try #require(controller.menu.item(withTitle: "Recents")?.submenu)
+        #expect(!vm.activeAssignments.values.contains(lockOnlyItem.id))
+        #expect(vm.activeLockScreenWallpaperID == lockOnlyItem.id)
+        #expect(lockRecentsSubmenu.item(withTitle: lockOnlyItem.title)?.state == .on)
+
+        await vm.shutdownAndWait()
+        controller.rebuildMenu()
+        #expect(!controller.controlsRowView.previousButton.isEnabled)
+        #expect(!controller.controlsRowView.nextButton.isEnabled)
+        #expect(!controller.controlsRowView.shuffleButton.isEnabled)
+
+        controller.stop()
+        #expect(!controller.isStatusItemVisible)
+        #expect(controller.menu.delegate == nil)
+        #expect(controller.menu.items.isEmpty)
+    }
+
+    @Test("AppDelegate keepRunningInMenuBar policy, settings reveal, and applicationWillTerminate teardown")
+    func testAppDelegateKeepRunningInMenuBarPolicyAndTeardown() async throws {
+        let harness = try makePR5Harness(enableSystemMonitors: false)
+        let vm = harness.viewModel
+
+        var terminateCount = 0
+        var openMainCount = 0
+        var openSettingsCount = 0
+
+        let delegate = AppDelegate(
+            enableLiveStatusItem: false,
+            terminateHandler: { terminateCount += 1 }
+        )
+        delegate.openMainWindowHandler = { openMainCount += 1 }
+        delegate.openSettingsWindowHandler = { openSettingsCount += 1 }
+
+        let browserWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        browserWindow.title = WallspaceCoreInfo.appName
+        browserWindow.isReleasedWhenClosed = false
+
+        let settingsWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        settingsWindow.title = "Settings"
+        settingsWindow.identifier = NSUserInterfaceItemIdentifier("settings")
+        settingsWindow.isReleasedWhenClosed = false
+
+        defer {
+            browserWindow.orderOut(nil)
+            browserWindow.close()
+            settingsWindow.orderOut(nil)
+            settingsWindow.close()
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            vm.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await vm.bootstrap()
+        delegate.attach(viewModel: vm)
+
+        let controller = try #require(delegate.menuBarController)
+        #expect(!controller.isStatusItemVisible)
+        #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(NSApplication.shared))
+        #expect(vm.keepRunningInMenuBar)
+
+        delegate.revealOrOpenSettingsWindow()
+        #expect(openSettingsCount == 1)
+
+        // Closing browser window when keepRunningInMenuBar == true keeps the app alive.
+        browserWindow.orderBack(nil)
+        #expect(browserWindow.isVisible)
+        browserWindow.close()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(terminateCount == 0)
+        #expect(vm.isBootstrapped)
+        #expect(delegate.menuBarController != nil)
+
+        // Disabling keepRunningInMenuBar while browser and Settings are open waits until all close.
+        await vm.setKeepRunningInMenuBar(false)
+        #expect(!vm.keepRunningInMenuBar)
+
+        browserWindow.orderBack(nil)
+        settingsWindow.orderBack(nil)
+        delegate.revealOrOpenSettingsWindow()
+        #expect(openSettingsCount == 1)
+
+        browserWindow.close()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(terminateCount == 0)
+
+        settingsWindow.close()
+        let didTerminateOnLastWindowClose = await waitUntil {
+            terminateCount == 1
+        }
+        #expect(didTerminateOnLastWindowClose)
+
+        // Verify Quit callback routes cleanly through terminateHandler and Open routes cleanly.
+        let openMenuItem = try #require(controller.menu.item(withTitle: "Open WallspaceLocal"))
+        _ = openMenuItem.target?.perform(openMenuItem.action, with: openMenuItem)
+        #expect(openMainCount == 1)
+
+        let quitMenuItem = try #require(controller.menu.item(withTitle: "Quit WallspaceLocal"))
+        _ = quitMenuItem.target?.perform(quitMenuItem.action, with: quitMenuItem)
+        #expect(terminateCount == 2)
+
+        delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        #expect(delegate.menuBarController == nil)
+        #expect(vm.onMenuBarStateChanged == nil)
+        #expect(!vm.isBootstrapped)
+        #expect(vm.loadingState == .idle)
+    }
+
+    @Test("SettingsView all 7 sections and updated RootShellView with Settings button render cleanly in NSHostingView")
+    func testSettingsViewAllSectionsAndUpdatedRootShellRenderCleanly() async throws {
+        let harness = try makePR5Harness(
+            initialOccludedDisplays: ["1"],
+            initialPowerStatus: PowerStatusSnapshot(
+                isLowPowerModeEnabled: true,
+                isOnBattery: true,
+                batteryPercent: 35
+            ),
+            initialLoginStatus: .requiresApproval,
+            enableSystemMonitors: true
+        )
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        let vm = harness.viewModel
+        let watchedDir = harness.baseURL.appendingPathComponent("WatchedFolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: watchedDir, withIntermediateDirectories: true)
+        try AppTestFixtures.createSamplePNG(
+            at: watchedDir.appendingPathComponent("dawn_ridge.png", isDirectory: false),
+            width: 320,
+            height: 180
+        )
+
+        await harness.logger.log(.info, category: "SettingsSmoke", "Loaded local settings test fixture.")
+        await harness.logger.log(.warning, category: "SettingsSmoke", "Simulated battery warning entry.")
+        await harness.logger.log(.error, category: "SettingsSmoke", "Simulated diagnostic error entry.")
+
+        await vm.bootstrap()
+        await vm.addWatchedFolder(watchedDir)
+
+        let videoItem = try #require(vm.availableItems.first { $0.mediaKind == .video })
+        let imageItem = try #require(vm.availableItems.first { $0.mediaKind == .image })
+        await vm.apply(videoItem, target: .allDisplays)
+        await vm.apply(imageItem, target: .display("2"))
+        await vm.apply(imageItem, target: .lockScreen)
+        await vm.assignWallpaperToDayNight(videoItem, phase: .day)
+        await vm.assignWallpaperToLightDark(imageItem, mode: .dark)
+        await vm.refreshSystemStats()
+        await vm.refreshLogs()
+
+        #expect(SettingsSection.allCases.map(\.title) == [
+            "General",
+            "Playback",
+            "Automation",
+            "Power & Pause",
+            "Storage & Cache",
+            "Logs",
+            "About"
+        ])
+        #expect(vm.activeLockScreenWallpaperID == imageItem.id)
+        #expect(vm.perMonitorOverrides["2"] == imageItem.id)
+        #expect(!vm.watchedFolders.isEmpty)
+        #expect(!vm.logText.isEmpty)
+
+        func assertLayoutsCleanly<V: View>(_ view: V, sizes: [CGSize]) {
+            for size in sizes {
+                let hostingView = NSHostingView(
+                    rootView: AnyView(view.frame(width: size.width, height: size.height))
+                )
+                hostingView.frame = NSRect(origin: .zero, size: size)
+                hostingView.layoutSubtreeIfNeeded()
+                #expect(hostingView.fittingSize.width > 0)
+                #expect(hostingView.fittingSize.height > 0)
+                #expect(hostingView.fittingSize.width <= size.width)
+                #expect(hostingView.bounds.size == size)
+
+                hostingView.rootView = AnyView(EmptyView())
+                hostingView.layoutSubtreeIfNeeded()
+            }
+        }
+
+        let settingsSizes = [
+            CGSize(width: 360, height: 500),
+            CGSize(width: 680, height: 500),
+            CGSize(width: 760, height: 580)
+        ]
+        for section in SettingsSection.allCases {
+            assertLayoutsCleanly(
+                SettingsView(viewModel: vm, initialSection: section),
+                sizes: settingsSizes
+            )
+        }
+
+        let rootShellSizes = [
+            CGSize(width: 900, height: 620),
+            CGSize(width: 1240, height: 820)
+        ]
+        for tab in WallspaceTab.allCases {
+            vm.selectedTab = tab
+            assertLayoutsCleanly(
+                RootShellView(viewModel: vm, onImportRequested: {}, onOpenSettings: {}),
+                sizes: rootShellSizes
+            )
+        }
+
+        await vm.shutdownAndWait()
+    }
+
+    @Test("Launching already auto-paused starts surfaces paused and suppresses initial playlist rotation")
+    func testBootstrapStartsSurfacesPausedAndSuppressesInitialPlaylistRotation() async throws {
+        // Phase 1: Initial Low Power Mode + pausePlaylistsOnAutoPause == true.
+        do {
+            let harness = try makePR5Harness(
+                initialPowerStatus: PowerStatusSnapshot(
+                    isLowPowerModeEnabled: true,
+                    isOnBattery: false,
+                    batteryPercent: nil
+                ),
+                enableSystemMonitors: true
+            )
+            defer {
+                harness.viewModel.shutdown()
+                try? FileManager.default.removeItem(at: harness.baseURL)
+            }
+
+            let seeder = StarterWallpaperGenerator(
+                paths: harness.paths,
+                metadataProbe: MediaMetadataInspector(),
+                width: 320,
+                height: 180,
+                fps: 10,
+                durationSeconds: 0.2,
+                logger: harness.logger
+            )
+            let starters = try await seeder.ensureStartersExist(registerIn: harness.libraryStore)
+            let videos = starters.filter { $0.mediaKind == .video }
+            #expect(videos.count >= 3)
+            let savedDesktop = videos[0]
+            let playlistItemA = videos[1]
+            let playlistItemB = videos[2]
+
+            _ = try await harness.stateStore.update { state in
+                state.globalDesktopWallpaperID = savedDesktop.id
+                state.autoPause.pauseOnLowPowerMode = true
+                state.autoPause.pausePlaylistsOnAutoPause = true
+            }
+            let playlist = try await harness.playlistsStore.createPlaylist(
+                name: "Launch Low Power Mix",
+                wallpaperIDs: [playlistItemA.id, playlistItemB.id],
+                rotationInterval: .fifteenMinutes,
+                isShuffleEnabled: false
+            )
+            _ = try await harness.playlistsStore.setActivePlaylist(playlist.id, for: .desktopOnly)
+
+            let vm = harness.viewModel
+            await vm.bootstrap()
+
+            let surface1 = try #require(harness.surfaceRegistry.surface(for: "1"))
+            let surface2 = try #require(harness.surfaceRegistry.surface(for: "2"))
+            #expect(surface1.displayVideoPausedHistory == [true])
+            #expect(surface2.displayVideoPausedHistory == [true])
+            #expect(surface1.isPaused)
+            #expect(surface2.isPaused)
+            #expect(vm.isEffectivelyPausedAll)
+            #expect(vm.autoPauseSnapshot.shouldPausePlaylists)
+            #expect(vm.activeAssignments["1"] == savedDesktop.id)
+            #expect(vm.activeAssignments["2"] == savedDesktop.id)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == true)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.currentWallpaperID == nil)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.isEffectivelyRotatingDesktop == false)
+
+            // Clearing Low Power Mode resumes desktop playback and unpauses playlist rotation.
+            harness.powerMonitor.emit(.acDesktop)
+            let resumed = await waitUntil {
+                !vm.isEffectivelyPausedAll
+                    && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false
+            }
+            #expect(resumed)
+            #expect(!surface1.isPaused)
+            #expect(!surface2.isPaused)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.isEffectivelyRotatingDesktop == true)
+
+            await vm.shutdownAndWait()
+        }
+
+        // Phase 2: Initial fullscreen display "1" + pausePlaylistsOnAutoPause == true.
+        do {
+            let harness = try makePR5Harness(
+                initialOccludedDisplays: ["1"],
+                initialPowerStatus: .acDesktop,
+                enableSystemMonitors: true
+            )
+            defer {
+                harness.viewModel.shutdown()
+                try? FileManager.default.removeItem(at: harness.baseURL)
+            }
+
+            let seeder = StarterWallpaperGenerator(
+                paths: harness.paths,
+                metadataProbe: MediaMetadataInspector(),
+                width: 320,
+                height: 180,
+                fps: 10,
+                durationSeconds: 0.2,
+                logger: harness.logger
+            )
+            let starters = try await seeder.ensureStartersExist(registerIn: harness.libraryStore)
+            let videos = starters.filter { $0.mediaKind == .video }
+            #expect(videos.count >= 3)
+            let savedDesktop = videos[0]
+            let playlistItemA = videos[1]
+            let playlistItemB = videos[2]
+
+            _ = try await harness.stateStore.update { state in
+                state.globalDesktopWallpaperID = savedDesktop.id
+                state.autoPause.pauseOnFullscreen = true
+                state.autoPause.pausePlaylistsOnAutoPause = true
+            }
+            let playlist = try await harness.playlistsStore.createPlaylist(
+                name: "Launch Fullscreen Mix",
+                wallpaperIDs: [playlistItemA.id, playlistItemB.id],
+                rotationInterval: .fifteenMinutes,
+                isShuffleEnabled: false
+            )
+            _ = try await harness.playlistsStore.setActivePlaylist(playlist.id, for: .desktopOnly)
+
+            let vm = harness.viewModel
+            await vm.bootstrap()
+
+            let surface1 = try #require(harness.surfaceRegistry.surface(for: "1"))
+            let surface2 = try #require(harness.surfaceRegistry.surface(for: "2"))
+            #expect(surface1.displayVideoPausedHistory == [true])
+            #expect(surface2.displayVideoPausedHistory == [false])
+            #expect(surface1.isPaused)
+            #expect(!surface2.isPaused)
+            #expect(vm.autoPauseSnapshot.fullscreenAutoPausedDisplays == ["1"])
+            #expect(vm.autoPauseSnapshot.shouldPausePlaylists)
+            #expect(vm.activeAssignments["1"] == savedDesktop.id)
+            #expect(vm.activeAssignments["2"] == savedDesktop.id)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == true)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.currentWallpaperID == nil)
+
+            await vm.shutdownAndWait()
+        }
+    }
+
+    @Test("SettingsView log filtering anchors level tokens, keeps continuations, and caps display tail at 1500 lines")
+    func testSettingsViewLogFilteringAnchoringAndDisplayTailCap() {
+        let rawLog = [
+            "[2026-12-10T15:00:00.000Z] [INFO] [Engine] Bootstrapped fine (unrelated text mentioning ] [ERROR] [ inside body)",
+            "[2026-12-10T15:00:01.000Z] [ERROR] [Engine] Playback failed:",
+            "continuation line 1 with details",
+            "[bracketed-detail] continuation line 2",
+            "[2026-12-10T15:00:02.000Z] [DEBUG] [Engine] Debug trace line",
+            "[2026-12-10T15:00:03.000Z] [WARNING] [Storage] Low disk cache warning"
+        ].joined(separator: "\n")
+
+        let errorLines = SettingsView.filterLogLines(rawLog, level: .error)
+        #expect(errorLines == [
+            "[2026-12-10T15:00:01.000Z] [ERROR] [Engine] Playback failed:",
+            "continuation line 1 with details",
+            "[bracketed-detail] continuation line 2"
+        ])
+
+        let infoLines = SettingsView.filterLogLines(rawLog, level: .info)
+        #expect(infoLines == [
+            "[2026-12-10T15:00:00.000Z] [INFO] [Engine] Bootstrapped fine (unrelated text mentioning ] [ERROR] [ inside body)"
+        ])
+
+        let warningLines = SettingsView.filterLogLines(rawLog, level: .warning)
+        #expect(warningLines == [
+            "[2026-12-10T15:00:03.000Z] [WARNING] [Storage] Low disk cache warning"
+        ])
+
+        let manyLines = (1...1605).map { index in
+            "[2026-12-10T15:00:00.000Z] [INFO] [Bulk] Entry \(index)"
+        }
+        let tail = SettingsView.displayedLogTail(from: manyLines)
+        #expect(tail.totalMatchingCount == 1605)
+        #expect(tail.lines.count == SettingsView.maxDisplayedLogLines)
+        #expect(tail.lines.first == "[2026-12-10T15:00:00.000Z] [INFO] [Bulk] Entry 106")
+        #expect(tail.lines.last == "[2026-12-10T15:00:00.000Z] [INFO] [Bulk] Entry 1605")
     }
 }
