@@ -846,9 +846,9 @@ struct AppViewModelTests {
         #expect(hostingView.fittingSize.height > 0)
     }
 
-    @Test("All PR 3 SwiftUI views render and lay out cleanly in NSHostingView at 900x620 and 1240x820")
+    @Test("All SwiftUI views including PlaylistsView and 5-tab RootShellView render cleanly in NSHostingView at 900x620 and 1240x820")
     func testAllViewsRenderCleanlyInsideNSHostingView() async throws {
-        let harness = try makeHarness()
+        let harness = try makeAutomationHarness()
         defer {
             harness.viewModel.shutdown()
             try? FileManager.default.removeItem(at: harness.baseURL)
@@ -862,6 +862,9 @@ struct AppViewModelTests {
         let vm = harness.viewModel
         let videoItem = try #require(vm.availableItems.first { $0.mediaKind == .video })
         let imageItem = try #require(vm.availableItems.first { $0.mediaKind == .image })
+        let allAvailableIDs = vm.availableItems.map(\.id)
+
+        #expect(WallspaceTab.allCases.map(\.title) == ["Home", "Explore", "Popular", "Playlists", "Custom"])
 
         await vm.apply(videoItem, target: .allDisplays)
         await vm.apply(imageItem, target: .lockScreen)
@@ -880,6 +883,7 @@ struct AppViewModelTests {
                 hostingView.layoutSubtreeIfNeeded()
                 #expect(hostingView.fittingSize.width > 0)
                 #expect(hostingView.fittingSize.height > 0)
+                #expect(hostingView.fittingSize.width <= size.width)
                 #expect(hostingView.bounds.size == size)
 
                 hostingView.rootView = AnyView(EmptyView())
@@ -887,9 +891,34 @@ struct AppViewModelTests {
             }
         }
 
+        // Empty playlists state on both sub-tabs.
+        assertLayoutsCleanly(PlaylistsView(viewModel: vm, initialSection: .playlists))
+        assertLayoutsCleanly(PlaylistsView(viewModel: vm, initialSection: .schedules))
+
+        // Populate playlists (1-item, 4-item collage, and empty) + active slot + schedule assignments.
+        let activePlaylist = try #require(await vm.createPlaylist(
+            name: "Daytime Rotation",
+            wallpaperIDs: Array(allAvailableIDs.prefix(4)),
+            rotationInterval: .fifteenMinutes,
+            isShuffleEnabled: true
+        ))
+        _ = try #require(await vm.createPlaylist(
+            name: "Single Item Set",
+            wallpaperIDs: [videoItem.id],
+            rotationInterval: .oneHour,
+            isShuffleEnabled: false
+        ))
+        _ = try #require(await vm.createPlaylist(name: "Draft Empty Set"))
+        await vm.activatePlaylist(activePlaylist.id, for: .combined)
+        await vm.assignWallpaperToDayNight(videoItem, phase: .day)
+        await vm.assignWallpaperToLightDark(imageItem, mode: .dark)
+        await vm.apply(imageItem, target: .lockScreen)
+
         assertLayoutsCleanly(HomeView(viewModel: vm))
         assertLayoutsCleanly(ExploreView(viewModel: vm))
         assertLayoutsCleanly(PopularView(viewModel: vm))
+        assertLayoutsCleanly(PlaylistsView(viewModel: vm, initialSection: .playlists))
+        assertLayoutsCleanly(PlaylistsView(viewModel: vm, initialSection: .schedules))
         assertLayoutsCleanly(CustomView(viewModel: vm))
         assertLayoutsCleanly(FullscreenPreviewView(item: videoItem, viewModel: vm))
         assertLayoutsCleanly(FullscreenPreviewView(item: imageItem, viewModel: vm))
@@ -911,6 +940,8 @@ struct AppViewModelTests {
         assertLayoutsCleanly(RootShellView(viewModel: vm))
         vm.closeSearchOverlay()
         vm.closeFullscreen()
+
+        await vm.shutdownAndWait()
     }
 
     @Test("AppDelegate queues pre-attachment deep links and executes warm deep links serially in FIFO order")
@@ -1619,6 +1650,22 @@ struct AppViewModelTests {
                 AutomationSchedulesSection(viewModel: vm)
                     .padding(20)
             },
+            size: CGSize(width: 1240, height: 820)
+        )
+        assertLayoutsCleanly(
+            PlaylistsView(viewModel: vm, initialSection: .playlists),
+            size: CGSize(width: 900, height: 620)
+        )
+        assertLayoutsCleanly(
+            PlaylistsView(viewModel: vm, initialSection: .schedules),
+            size: CGSize(width: 900, height: 620)
+        )
+        assertLayoutsCleanly(
+            PlaylistsView(viewModel: vm, initialSection: .playlists),
+            size: CGSize(width: 1240, height: 820)
+        )
+        assertLayoutsCleanly(
+            PlaylistsView(viewModel: vm, initialSection: .schedules),
             size: CGSize(width: 1240, height: 820)
         )
 

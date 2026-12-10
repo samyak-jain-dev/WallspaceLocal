@@ -141,6 +141,10 @@ struct HomeView: View {
                     )
                 }
 
+                if !viewModel.playlists.isEmpty {
+                    playlistsSection
+                }
+
                 if !viewModel.favoriteItems.isEmpty {
                     carouselSection(
                         title: "Favorites",
@@ -396,11 +400,13 @@ struct HomeView: View {
             } label: {
                 Image(systemName: hero.isLiked ? "heart.fill" : "heart")
                     .foregroundStyle(hero.isLiked ? WallspaceTheme.dangerText : WallspaceTheme.textSecondary)
-                    .frame(width: 16, height: 16)
+                    .frame(width: 14, height: 14)
             }
             .buttonStyle(SecondaryActionButtonStyle())
             .accessibilityLabel(hero.isLiked ? "Remove from Favorites" : "Add to Favorites")
             .help(hero.isLiked ? "Remove from Favorites" : "Add to Favorites")
+
+            AddToPlaylistPopover(item: hero, viewModel: viewModel, iconOnly: true)
         }
     }
 
@@ -519,6 +525,40 @@ struct HomeView: View {
                 LazyHStack(alignment: .top, spacing: WallspaceTheme.cardSpacing) {
                     ForEach(items) { item in
                         WallpaperCardView(item: item, viewModel: viewModel)
+                            .frame(width: 280)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private var playlistsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("Playlists")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(WallspaceTheme.textPrimary)
+
+                Text(viewModel.playlists.count == 1 ? "1 playlist" : "\(viewModel.playlists.count) playlists")
+                    .font(.caption)
+                    .foregroundStyle(WallspaceTheme.textMuted)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    viewModel.selectedTab = .playlists
+                } label: {
+                    Text("See All")
+                }
+                .buttonStyle(SecondaryActionButtonStyle())
+                .accessibilityLabel("See all playlists")
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: WallspaceTheme.cardSpacing) {
+                    ForEach(viewModel.playlists) { playlist in
+                        HomePlaylistCard(playlist: playlist, viewModel: viewModel)
                             .frame(width: 280)
                     }
                 }
@@ -749,5 +789,194 @@ struct HomeView: View {
             NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
         }
         loadedHeroItemID = requestedID
+    }
+}
+
+private struct HomePlaylistCard: View {
+    let playlist: WallpaperPlaylist
+    let viewModel: AppViewModel
+
+    // Use State<Value> storage directly because Swift 6.4 CLT omits libSwiftUIMacros.dylib.
+    private var _isHovered = State(initialValue: false)
+    private var isHovered: Bool {
+        get { _isHovered.wrappedValue }
+        nonmutating set { _isHovered.wrappedValue = newValue }
+    }
+
+    private var activeSlot: PlaylistSlot? {
+        viewModel.activeSlot(for: playlist.id)
+    }
+
+    private var resolvedPreviewItems: [WallpaperItem] {
+        let resolved = playlist.wallpaperIDs.compactMap { viewModel.item(for: $0) }
+        let availableFirst = resolved.filter { $0.availability == .available }
+        let fallbackOffline = resolved.filter { $0.availability != .available }
+        return Array((availableFirst + fallbackOffline).prefix(4))
+    }
+
+    private var itemCountLabel: String {
+        playlist.wallpaperIDs.count == 1 ? "1 item" : "\(playlist.wallpaperIDs.count) items"
+    }
+
+    private var activeSlotTitle: String? {
+        switch activeSlot {
+        case .combined: "Combined"
+        case .desktopOnly: "Desktop"
+        case .lockScreenOnly: "Lock Screen"
+        case nil: nil
+        }
+    }
+
+    var body: some View {
+        Button {
+            viewModel.selectedPlaylistID = playlist.id
+            viewModel.selectedTab = .playlists
+        } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack(alignment: .topLeading) {
+                    previewVisual
+                        .frame(width: 280, height: 158)
+                        .clipped()
+
+                    HStack(spacing: 6) {
+                        if let activeSlotTitle {
+                            cardBadge(
+                                title: activeSlotTitle,
+                                systemImage: "play.circle.fill",
+                                foreground: WallspaceTheme.successText
+                            )
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if playlist.isShuffleEnabled {
+                            cardBadge(
+                                title: "Shuffle",
+                                systemImage: "shuffle",
+                                foreground: WallspaceTheme.accentReadable
+                            )
+                        }
+                    }
+                    .padding(8)
+                    .allowsHitTesting(false)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(playlist.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(WallspaceTheme.textPrimary)
+                        .lineLimit(1)
+
+                    Text("\(itemCountLabel) | \(playlist.rotationInterval.label)")
+                        .font(.caption)
+                        .foregroundStyle(WallspaceTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(WallspaceTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: WallspaceTheme.cardRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: WallspaceTheme.cardRadius, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: activeSlot != nil ? 1.5 : 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .pointingHandCursor()
+        .accessibilityLabel(accessibilityDescription)
+    }
+
+    @ViewBuilder
+    private var previewVisual: some View {
+        let items = resolvedPreviewItems
+        if items.count >= 4 {
+            VStack(spacing: 2) {
+                HStack(spacing: 2) {
+                    collageThumbnail(for: items[0], size: CGSize(width: 139, height: 78))
+                    collageThumbnail(for: items[1], size: CGSize(width: 139, height: 78))
+                }
+                HStack(spacing: 2) {
+                    collageThumbnail(for: items[2], size: CGSize(width: 139, height: 78))
+                    collageThumbnail(for: items[3], size: CGSize(width: 139, height: 78))
+                }
+            }
+            .background(WallspaceTheme.canvas)
+        } else if items.count >= 2 {
+            HStack(spacing: 2) {
+                collageThumbnail(for: items[0], size: CGSize(width: 139, height: 158))
+                collageThumbnail(for: items[1], size: CGSize(width: 139, height: 158))
+            }
+            .background(WallspaceTheme.canvas)
+        } else if let first = items.first {
+            CachedWallpaperThumbnailView(
+                item: first,
+                viewModel: viewModel,
+                maxDimension: 360,
+                emptyPlaceholderSymbol: "rectangle.stack",
+                placeholderFont: .title2,
+                fixedSize: CGSize(width: 280, height: 158)
+            )
+        } else {
+            ZStack {
+                WallspaceTheme.canvas
+                Image(systemName: "rectangle.stack")
+                    .font(.title2)
+                    .foregroundStyle(WallspaceTheme.textMuted)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func collageThumbnail(for item: WallpaperItem, size: CGSize) -> some View {
+        CachedWallpaperThumbnailView(
+            item: item,
+            viewModel: viewModel,
+            maxDimension: 240,
+            emptyPlaceholderSymbol: "photo",
+            placeholderFont: .subheadline,
+            fixedSize: size
+        )
+    }
+
+    private func cardBadge(title: String, systemImage: String?, foreground: Color) -> some View {
+        HStack(spacing: 3) {
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(WallspaceTheme.surface.opacity(0.92))
+        .clipShape(RoundedRectangle(cornerRadius: WallspaceTheme.badgeRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: WallspaceTheme.badgeRadius, style: .continuous)
+                .strokeBorder(WallspaceTheme.subtleBorder, lineWidth: 1)
+        }
+    }
+
+    private var borderColor: Color {
+        if activeSlot != nil {
+            return WallspaceTheme.accentReadable
+        }
+        return isHovered ? WallspaceTheme.controlBorder : WallspaceTheme.subtleBorder
+    }
+
+    private var accessibilityDescription: String {
+        var parts = [playlist.name, itemCountLabel, playlist.rotationInterval.label]
+        if let activeSlotTitle {
+            parts.append("Active on \(activeSlotTitle)")
+        }
+        return parts.joined(separator: ", ")
     }
 }

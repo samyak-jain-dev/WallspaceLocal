@@ -6,6 +6,7 @@ enum WallspaceTab: String, CaseIterable, Identifiable, Sendable {
     case home
     case explore
     case popular
+    case playlists
     case custom
 
     var id: String { rawValue }
@@ -15,6 +16,7 @@ enum WallspaceTab: String, CaseIterable, Identifiable, Sendable {
         case .home: "Home"
         case .explore: "Explore"
         case .popular: "Popular"
+        case .playlists: "Playlists"
         case .custom: "Custom"
         }
     }
@@ -24,6 +26,7 @@ enum WallspaceTab: String, CaseIterable, Identifiable, Sendable {
         case .home: "house"
         case .explore: "square.grid.2x2"
         case .popular: "flame"
+        case .playlists: "rectangle.stack"
         case .custom: "folder"
         }
     }

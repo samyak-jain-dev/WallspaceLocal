@@ -69,10 +69,15 @@ struct WallspaceAppMain: App {
                 }
                 .keyboardShortcut("3", modifiers: [.command])
 
+                Button("Playlists") {
+                    selectTab(.playlists)
+                }
+                .keyboardShortcut("4", modifiers: [.command])
+
                 Button("Custom") {
                     selectTab(.custom)
                 }
-                .keyboardShortcut("4", modifiers: [.command])
+                .keyboardShortcut("5", modifiers: [.command])
             }
         }
     }
