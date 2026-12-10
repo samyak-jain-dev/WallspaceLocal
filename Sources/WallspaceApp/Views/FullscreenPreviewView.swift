@@ -864,8 +864,92 @@ struct FullscreenPreviewView: View {
         }
     }
 
+    private var isAssignedToAnyScheduleSlot: Bool {
+        viewModel.dayNightConfig.dayWallpaperID == item.id
+            || viewModel.dayNightConfig.nightWallpaperID == item.id
+            || viewModel.lightDarkConfig.lightWallpaperID == item.id
+            || viewModel.lightDarkConfig.darkWallpaperID == item.id
+    }
+
     private var utilityActionButtons: some View {
         HStack(spacing: 8) {
+            AddToPlaylistPopover(item: item, viewModel: viewModel, iconOnly: true)
+                .disabled(item.availability != .available)
+
+            Menu {
+                Button {
+                    Task {
+                        await viewModel.assignWallpaperToDayNight(item, phase: .day)
+                    }
+                } label: {
+                    scheduleMenuOptionLabel(
+                        title: "Set as Day Wallpaper",
+                        isAssigned: viewModel.dayNightConfig.dayWallpaperID == item.id
+                    )
+                }
+
+                Button {
+                    Task {
+                        await viewModel.assignWallpaperToDayNight(item, phase: .night)
+                    }
+                } label: {
+                    scheduleMenuOptionLabel(
+                        title: "Set as Night Wallpaper",
+                        isAssigned: viewModel.dayNightConfig.nightWallpaperID == item.id
+                    )
+                }
+
+                Divider()
+
+                Button {
+                    Task {
+                        await viewModel.assignWallpaperToLightDark(item, mode: .light)
+                    }
+                } label: {
+                    scheduleMenuOptionLabel(
+                        title: "Set as Light Mode Wallpaper",
+                        isAssigned: viewModel.lightDarkConfig.lightWallpaperID == item.id
+                    )
+                }
+
+                Button {
+                    Task {
+                        await viewModel.assignWallpaperToLightDark(item, mode: .dark)
+                    }
+                } label: {
+                    scheduleMenuOptionLabel(
+                        title: "Set as Dark Mode Wallpaper",
+                        isAssigned: viewModel.lightDarkConfig.darkWallpaperID == item.id
+                    )
+                }
+            } label: {
+                Image(systemName: "calendar.badge.clock")
+                    .foregroundStyle(
+                        item.availability != .available
+                            ? WallspaceTheme.textMuted
+                            : (isAssignedToAnyScheduleSlot ? WallspaceTheme.accentReadable : WallspaceTheme.textSecondary)
+                    )
+                    .frame(width: 14, height: 14)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(item.availability == .available ? WallspaceTheme.surfaceElevated : WallspaceTheme.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: WallspaceTheme.controlRadius, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: WallspaceTheme.controlRadius, style: .continuous)
+                            .strokeBorder(
+                                item.availability == .available ? WallspaceTheme.controlBorder : WallspaceTheme.subtleBorder,
+                                lineWidth: 1
+                            )
+                    }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(item.availability != .available)
+            .accessibilityLabel("Assign to Schedule")
+            .help("Assign to Schedule")
+            .pointingHandCursor()
+
             Button {
                 Task {
                     await viewModel.toggleLike(item)
@@ -905,6 +989,15 @@ struct FullscreenPreviewView: View {
             .help("Delete Wallpaper")
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private func scheduleMenuOptionLabel(title: String, isAssigned: Bool) -> some View {
+        if isAssigned {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
     }
 
     private var metadataInspector: some View {

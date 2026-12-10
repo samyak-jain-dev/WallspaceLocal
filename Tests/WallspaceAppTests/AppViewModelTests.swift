@@ -173,6 +173,148 @@ private final class FakeWallpaperSurface: WallpaperSurfaceControlling {
     }
 }
 
+private final class TestAppClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ initial: Date) {
+        self.current = initial
+    }
+
+    func now() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func set(_ newDate: Date) {
+        lock.lock()
+        current = newDate
+        lock.unlock()
+    }
+}
+
+private final class TestAppWakeObserver: SystemWakeObserving, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable () -> Void)?
+
+    func start(onWake: @escaping @Sendable () -> Void) {
+        lock.lock()
+        handler = onWake
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        handler = nil
+        lock.unlock()
+    }
+
+    func triggerWake() {
+        let current: (@Sendable () -> Void)?
+        lock.lock()
+        current = handler
+        lock.unlock()
+        current?()
+    }
+
+    func isObserving() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler != nil
+    }
+}
+
+private final class TestAppAppearanceObserver: SystemAppearanceObserving, @unchecked Sendable {
+    private let lock = NSLock()
+    private var mode: SystemAppearanceMode
+    private var handler: (@Sendable (SystemAppearanceMode) -> Void)?
+
+    init(initialMode: SystemAppearanceMode) {
+        self.mode = initialMode
+    }
+
+    func currentAppearance() -> SystemAppearanceMode {
+        lock.lock()
+        defer { lock.unlock() }
+        return mode
+    }
+
+    func start(onChange: @escaping @Sendable (SystemAppearanceMode) -> Void) {
+        lock.lock()
+        handler = onChange
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        handler = nil
+        lock.unlock()
+    }
+
+    func setModeAndNotify(_ newMode: SystemAppearanceMode) {
+        let current: (@Sendable (SystemAppearanceMode) -> Void)?
+        lock.lock()
+        mode = newMode
+        current = handler
+        lock.unlock()
+        current?(newMode)
+    }
+
+    func isObserving() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler != nil
+    }
+}
+
+private final class TestAutomationSleeper: @unchecked Sendable {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private let lock = NSLock()
+    private var waiters: [Waiter] = []
+
+    func sleep(_ duration: TimeInterval) async throws {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                waiters.append(Waiter(id: waiterID, continuation: continuation))
+                lock.unlock()
+            }
+        } onCancel: {
+            cancelWaiter(id: waiterID)
+        }
+    }
+
+    func activeWaiterCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiters.count
+    }
+
+    private func cancelWaiter(id: UUID) {
+        let removed: Waiter?
+        lock.lock()
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            removed = waiters.remove(at: index)
+        } else {
+            removed = nil
+        }
+        lock.unlock()
+        removed?.continuation.resume(throwing: CancellationError())
+    }
+}
+
 @Suite("AppViewModel Tests")
 @MainActor
 struct AppViewModelTests {
@@ -704,9 +846,9 @@ struct AppViewModelTests {
         #expect(hostingView.fittingSize.height > 0)
     }
 
-    @Test("All PR 3 SwiftUI views render and lay out cleanly in NSHostingView at 900x620 and 1240x820")
+    @Test("All SwiftUI views including PlaylistsView and 5-tab RootShellView render cleanly in NSHostingView at 900x620 and 1240x820")
     func testAllViewsRenderCleanlyInsideNSHostingView() async throws {
-        let harness = try makeHarness()
+        let harness = try makeAutomationHarness()
         defer {
             harness.viewModel.shutdown()
             try? FileManager.default.removeItem(at: harness.baseURL)
@@ -720,6 +862,9 @@ struct AppViewModelTests {
         let vm = harness.viewModel
         let videoItem = try #require(vm.availableItems.first { $0.mediaKind == .video })
         let imageItem = try #require(vm.availableItems.first { $0.mediaKind == .image })
+        let allAvailableIDs = vm.availableItems.map(\.id)
+
+        #expect(WallspaceTab.allCases.map(\.title) == ["Home", "Explore", "Popular", "Playlists", "Custom"])
 
         await vm.apply(videoItem, target: .allDisplays)
         await vm.apply(imageItem, target: .lockScreen)
@@ -738,6 +883,7 @@ struct AppViewModelTests {
                 hostingView.layoutSubtreeIfNeeded()
                 #expect(hostingView.fittingSize.width > 0)
                 #expect(hostingView.fittingSize.height > 0)
+                #expect(hostingView.fittingSize.width <= size.width)
                 #expect(hostingView.bounds.size == size)
 
                 hostingView.rootView = AnyView(EmptyView())
@@ -745,9 +891,34 @@ struct AppViewModelTests {
             }
         }
 
+        // Empty playlists state on both sub-tabs.
+        assertLayoutsCleanly(PlaylistsView(viewModel: vm, initialSection: .playlists))
+        assertLayoutsCleanly(PlaylistsView(viewModel: vm, initialSection: .schedules))
+
+        // Populate playlists (1-item, 4-item collage, and empty) + active slot + schedule assignments.
+        let activePlaylist = try #require(await vm.createPlaylist(
+            name: "Daytime Rotation",
+            wallpaperIDs: Array(allAvailableIDs.prefix(4)),
+            rotationInterval: .fifteenMinutes,
+            isShuffleEnabled: true
+        ))
+        _ = try #require(await vm.createPlaylist(
+            name: "Single Item Set",
+            wallpaperIDs: [videoItem.id],
+            rotationInterval: .oneHour,
+            isShuffleEnabled: false
+        ))
+        _ = try #require(await vm.createPlaylist(name: "Draft Empty Set"))
+        await vm.activatePlaylist(activePlaylist.id, for: .combined)
+        await vm.assignWallpaperToDayNight(videoItem, phase: .day)
+        await vm.assignWallpaperToLightDark(imageItem, mode: .dark)
+        await vm.apply(imageItem, target: .lockScreen)
+
         assertLayoutsCleanly(HomeView(viewModel: vm))
         assertLayoutsCleanly(ExploreView(viewModel: vm))
         assertLayoutsCleanly(PopularView(viewModel: vm))
+        assertLayoutsCleanly(PlaylistsView(viewModel: vm, initialSection: .playlists))
+        assertLayoutsCleanly(PlaylistsView(viewModel: vm, initialSection: .schedules))
         assertLayoutsCleanly(CustomView(viewModel: vm))
         assertLayoutsCleanly(FullscreenPreviewView(item: videoItem, viewModel: vm))
         assertLayoutsCleanly(FullscreenPreviewView(item: imageItem, viewModel: vm))
@@ -769,6 +940,8 @@ struct AppViewModelTests {
         assertLayoutsCleanly(RootShellView(viewModel: vm))
         vm.closeSearchOverlay()
         vm.closeFullscreen()
+
+        await vm.shutdownAndWait()
     }
 
     @Test("AppDelegate queues pre-attachment deep links and executes warm deep links serially in FIFO order")
@@ -949,5 +1122,640 @@ struct AppViewModelTests {
         await harness.viewModel.apply(item, target: .display("2"))
         #expect(harness.viewModel.activeToast?.kind == .error)
         #expect(harness.viewModel.displays == [remainingDisplay])
+    }
+
+    private struct AutomationHarness {
+        let baseURL: URL
+        let paths: StoragePaths
+        let stateStore: AppStateStore
+        let playlistsStore: PlaylistsStore
+        let libraryStore: LocalLibraryStore
+        let screenProvider: FakeScreenProvider
+        let imageApplier: FakeDesktopImageApplier
+        let clock: TestAppClock
+        let calendar: Calendar
+        let wakeObserver: TestAppWakeObserver
+        let appearanceObserver: TestAppAppearanceObserver
+        let sleeper: TestAutomationSleeper
+        let viewModel: AppViewModel
+    }
+
+    private func makeAutomationHarness(
+        hour: Int = 10,
+        minute: Int = 0,
+        initialAppearance: SystemAppearanceMode = .dark
+    ) throws -> AutomationHarness {
+        let baseURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WallspaceAutomationVMTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+        let paths = StoragePaths.temporary(baseURL: baseURL)
+        try paths.ensureDirectoriesExist()
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York")!
+        let initialDate = calendar.date(from: DateComponents(
+            calendar: calendar,
+            timeZone: calendar.timeZone,
+            year: 2026,
+            month: 6,
+            day: 15,
+            hour: hour,
+            minute: minute,
+            second: 0
+        ))!
+
+        let clock = TestAppClock(initialDate)
+        let wakeObserver = TestAppWakeObserver()
+        let appearanceObserver = TestAppAppearanceObserver(initialMode: initialAppearance)
+        let sleeper = TestAutomationSleeper()
+
+        let logger = AppLogger(logFileURL: paths.logFileURL)
+        let persistence = PersistenceStore(paths: paths, logger: logger)
+        let stateStore = AppStateStore(paths: paths, persistence: persistence)
+        let playlistsStore = PlaylistsStore(paths: paths, persistence: persistence)
+        let inspector = MediaMetadataInspector()
+        let libraryStore = LocalLibraryStore(
+            paths: paths,
+            persistence: persistence,
+            metadataProbe: inspector,
+            logger: logger
+        )
+        let collections = UserCollectionStores(stateStore: stateStore)
+        let thumbnailGenerator = ThumbnailGenerator(paths: paths)
+        let videoConverter = VideoConversionService(paths: paths, logger: logger)
+        let starterGenerator = StarterWallpaperGenerator(
+            paths: paths,
+            metadataProbe: inspector,
+            width: 320,
+            height: 180,
+            fps: 10,
+            durationSeconds: 0.2,
+            logger: logger
+        )
+        let imageApplier = FakeDesktopImageApplier()
+        let staticApplier = StaticWallpaperApplier(
+            thumbnailGenerator: thumbnailGenerator,
+            imageApplier: imageApplier,
+            logger: logger
+        )
+        let lockScreenBridge = LockScreenWallpaperBridge(
+            stateStore: stateStore,
+            staticApplier: staticApplier,
+            videoConverter: videoConverter,
+            logger: logger
+        )
+        let displays = [
+            DisplayDescriptor(
+                displayID: "1",
+                cgDisplayID: 1,
+                frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1040),
+                localizedName: "Studio Display",
+                isMain: true
+            ),
+            DisplayDescriptor(
+                displayID: "2",
+                cgDisplayID: 2,
+                frame: CGRect(x: 1920, y: 0, width: 1920, height: 1080),
+                visibleFrame: CGRect(x: 1920, y: 0, width: 1920, height: 1080),
+                localizedName: "Side Monitor",
+                isMain: false
+            )
+        ]
+        let screenProvider = FakeScreenProvider(displays: displays)
+        let monitorObserver = FakeMonitorObserver()
+        let engine = DesktopWallpaperEngine(
+            stateStore: stateStore,
+            library: libraryStore,
+            thumbnailGenerator: thumbnailGenerator,
+            staticApplier: staticApplier,
+            lockScreenBridge: lockScreenBridge,
+            screenProvider: screenProvider,
+            monitorObserver: monitorObserver,
+            surfaceFactory: { FakeWallpaperSurface(display: $0) },
+            logger: logger
+        )
+        let playlistController = PlaylistPlaybackController(
+            playlistsStore: playlistsStore,
+            libraryStore: libraryStore,
+            sleep: { duration in try await sleeper.sleep(duration) },
+            logger: logger
+        )
+        let dayNightScheduler = DayNightScheduler(
+            now: { clock.now() },
+            calendar: calendar,
+            wakeObserver: wakeObserver,
+            sleep: { duration in try await sleeper.sleep(duration) },
+            logger: logger
+        )
+        let lightDarkController = LightDarkController(
+            observer: appearanceObserver,
+            logger: logger
+        )
+        let automationArbiter = AutomationArbiter(
+            stateStore: stateStore,
+            playlistsStore: playlistsStore,
+            libraryStore: libraryStore,
+            playlistController: playlistController,
+            dayNightScheduler: dayNightScheduler,
+            lightDarkController: lightDarkController,
+            logger: logger
+        )
+
+        let viewModel = AppViewModel(
+            paths: paths,
+            persistence: persistence,
+            logger: logger,
+            stateStore: stateStore,
+            libraryStore: libraryStore,
+            collections: collections,
+            thumbnailGenerator: thumbnailGenerator,
+            videoConverter: videoConverter,
+            starterGenerator: starterGenerator,
+            staticApplier: staticApplier,
+            lockScreenBridge: lockScreenBridge,
+            screenProvider: screenProvider,
+            monitorObserver: monitorObserver,
+            engine: engine,
+            playlistsStore: playlistsStore,
+            playlistController: playlistController,
+            dayNightScheduler: dayNightScheduler,
+            lightDarkController: lightDarkController,
+            automationArbiter: automationArbiter,
+            enableFolderWatcher: false
+        )
+
+        return AutomationHarness(
+            baseURL: baseURL,
+            paths: paths,
+            stateStore: stateStore,
+            playlistsStore: playlistsStore,
+            libraryStore: libraryStore,
+            screenProvider: screenProvider,
+            imageApplier: imageApplier,
+            clock: clock,
+            calendar: calendar,
+            wakeObserver: wakeObserver,
+            appearanceObserver: appearanceObserver,
+            sleeper: sleeper,
+            viewModel: viewModel
+        )
+    }
+
+    private func waitUntil(
+        timeoutIterations: Int = 80,
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        for _ in 0..<timeoutIterations {
+            if condition() {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+
+    @Test("Playlist CRUD, unlimited creation, reordering, and Combined vs Split slot activation through AppViewModel")
+    func testPlaylistCRUDAndSlotActivationThroughAppViewModel() async throws {
+        let harness = try makeAutomationHarness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        let vm = harness.viewModel
+        let available = vm.availableItems
+        #expect(available.count >= 4)
+
+        let w1 = available[0]
+        let w2 = available[1]
+        let w3 = available[2]
+        let w4 = available[3]
+
+        let blankResult = await vm.createPlaylist(name: "   \n  ")
+        #expect(blankResult == nil)
+        #expect(vm.activeToast?.kind == .warning)
+
+        let p1 = try #require(await vm.createPlaylist(
+            name: "Focus Set",
+            wallpaperIDs: [w1.id, w2.id],
+            rotationInterval: .fiveMinutes,
+            isShuffleEnabled: false
+        ))
+        let p2 = try #require(await vm.createPlaylist(name: "Desktop Rotation", wallpaperIDs: [w2.id, w3.id]))
+        let p3 = try #require(await vm.createPlaylist(name: "Lock Screen Set", wallpaperIDs: [w4.id, w1.id]))
+        let p4 = try #require(await vm.createPlaylist(name: "Overflow Fourth", wallpaperIDs: [w1.id]))
+
+        #expect(vm.playlists.count == 4)
+        #expect(vm.selectedPlaylistID == p4.id)
+        #expect(vm.selectedPlaylist?.id == p4.id)
+
+        let blankRename = await vm.renamePlaylist(id: p1.id, name: "  ")
+        #expect(!blankRename)
+        #expect(vm.activeToast?.kind == .warning)
+
+        let renamed = await vm.renamePlaylist(id: p1.id, name: "Morning Loops")
+        #expect(renamed)
+        #expect(vm.playlists.first(where: { $0.id == p1.id })?.name == "Morning Loops")
+
+        await vm.toggleWallpaper(w3.id, inPlaylist: p1.id)
+        #expect(vm.playlists.first(where: { $0.id == p1.id })?.wallpaperIDs == [w1.id, w2.id, w3.id])
+        #expect(vm.playlistsContaining(wallpaperID: w3.id).map(\.id).contains(p1.id))
+
+        await vm.moveWallpaper(inPlaylist: p1.id, fromIndex: 2, toIndex: 0)
+        #expect(vm.playlists.first(where: { $0.id == p1.id })?.wallpaperIDs == [w3.id, w1.id, w2.id])
+
+        await vm.reorderWallpapers(inPlaylist: p1.id, orderedIDs: [w1.id, w2.id, w3.id])
+        #expect(vm.playlists.first(where: { $0.id == p1.id })?.wallpaperIDs == [w1.id, w2.id, w3.id])
+
+        await vm.setPlaylistRotationInterval(.fifteenMinutes, for: p1.id)
+        await vm.setPlaylistShuffleEnabled(false, for: p1.id)
+        #expect(vm.playlists.first(where: { $0.id == p1.id })?.rotationInterval == .fifteenMinutes)
+
+        await vm.activatePlaylist(p1.id, for: .combined)
+        #expect(vm.activeCombinedPlaylistID == p1.id)
+        #expect(vm.activeSlot(for: p1.id) == .combined)
+        #expect(vm.hasAnyActivePlaylist)
+        #expect(vm.activeAssignments["1"] == w1.id)
+        #expect(vm.activeAssignments["2"] == w1.id)
+        #expect(vm.activeLockScreenWallpaperID == w1.id)
+
+        await vm.stepNextPlaylist(slot: .combined)
+        #expect(vm.activeAssignments["1"] == w2.id)
+        #expect(vm.activeAssignments["2"] == w2.id)
+        #expect(vm.activeLockScreenWallpaperID == w2.id)
+
+        await vm.stepPreviousPlaylist(slot: .combined)
+        #expect(vm.activeAssignments["1"] == w1.id)
+        #expect(vm.activeLockScreenWallpaperID == w1.id)
+
+        await vm.activatePlaylist(p2.id, for: .desktopOnly)
+        await vm.activatePlaylist(p3.id, for: .lockScreenOnly)
+        #expect(vm.activeCombinedPlaylistID == nil)
+        #expect(vm.activeDesktopOnlyPlaylistID == p2.id)
+        #expect(vm.activeLockScreenOnlyPlaylistID == p3.id)
+        #expect(vm.activeSlot(for: p2.id) == .desktopOnly)
+        #expect(vm.activeSlot(for: p3.id) == .lockScreenOnly)
+        #expect(vm.activeAssignments["1"] == w2.id)
+        #expect(vm.activeAssignments["2"] == w2.id)
+        #expect(vm.activeLockScreenWallpaperID == w4.id)
+
+        await vm.stepNextPlaylist(slot: .desktopOnly)
+        #expect(vm.activeAssignments["1"] == w3.id)
+        #expect(vm.activeLockScreenWallpaperID == w4.id)
+
+        await vm.apply(w1, target: .allDisplays)
+        #expect(vm.activeAssignments["1"] == w1.id)
+        #expect(vm.activeAssignments["2"] == w1.id)
+        #expect(vm.activeDesktopOnlyPlaylistID == p2.id)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isDesktopPausedByManualApply == true)
+
+        await vm.resumeManualPlaylistPause(slot: .desktopOnly)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isDesktopPausedByManualApply == false)
+        #expect(vm.activeAssignments["1"] == w3.id)
+
+        let deletedOverflow = await vm.deletePlaylist(id: p4.id)
+        #expect(deletedOverflow)
+        #expect(!vm.playlists.contains(where: { $0.id == p4.id }))
+
+        await vm.stopPlaylistSlot(.desktopOnly)
+        await vm.stopPlaylistSlot(.lockScreenOnly)
+        #expect(!vm.hasAnyActivePlaylist)
+        #expect(vm.activeDesktopOnlyPlaylistID == nil)
+        #expect(vm.activeLockScreenOnlyPlaylistID == nil)
+
+        await vm.shutdownAndWait()
+    }
+
+    @Test("Automation applies to unified displays while preserving pinned single monitor overrides")
+    func testAutomationAppliesToUnifiedDisplaysWhilePreservingPinnedSingleMonitor() async throws {
+        let harness = try makeAutomationHarness(hour: 10, minute: 0)
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        let vm = harness.viewModel
+        let available = vm.availableItems
+        let wallA = available[0]
+        let wallB = available[1]
+        let wallC = available[2]
+        let wallD = available[3]
+
+        await vm.apply(wallB, target: .display("2"))
+        #expect(vm.activeAssignments["2"] == wallB.id)
+
+        let config = DayNightConfig(
+            isEnabled: true,
+            dayWallpaperID: wallA.id,
+            nightWallpaperID: wallC.id,
+            dayStartMinutes: 7 * 60,
+            nightStartMinutes: 19 * 60,
+            applyToDesktop: true,
+            applyToLockScreen: false
+        )
+        let saved = await vm.updateDayNightConfig(config)
+        #expect(saved)
+        #expect(vm.currentDayNightPhase == .day)
+        #expect(vm.desktopClaimedByScheduler == .dayNight)
+        #expect(vm.activeAssignments["1"] == wallA.id)
+        #expect(vm.activeAssignments["2"] == wallB.id)
+
+        let nightDate = harness.calendar.date(from: DateComponents(
+            calendar: harness.calendar,
+            timeZone: harness.calendar.timeZone,
+            year: 2026,
+            month: 6,
+            day: 15,
+            hour: 21,
+            minute: 0,
+            second: 0
+        ))!
+        harness.clock.set(nightDate)
+        harness.wakeObserver.triggerWake()
+
+        let transitionedToNight = await waitUntil {
+            vm.currentDayNightPhase == .night && vm.activeAssignments["1"] == wallC.id
+        }
+        #expect(transitionedToNight)
+        #expect(vm.activeAssignments["1"] == wallC.id)
+        #expect(vm.activeAssignments["2"] == wallB.id)
+
+        await vm.apply(wallD, target: .allDisplays)
+        #expect(vm.activeAssignments["1"] == wallD.id)
+        #expect(vm.activeAssignments["2"] == wallD.id)
+
+        await vm.shutdownAndWait()
+    }
+
+    @Test("Schedules enforce per-target mutual exclusion, quick-assign, deletion pruning, and clean shutdown")
+    func testSchedulesMutualExclusionAndQuickAssignAndDeletionPruning() async throws {
+        let harness = try makeAutomationHarness(hour: 10, minute: 0, initialAppearance: .dark)
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        let vm = harness.viewModel
+        let available = vm.availableItems
+        let wallA = available[0]
+        let wallB = available[1]
+        let wallC = available[2]
+        let wallD = available[3]
+
+        await vm.assignWallpaperToDayNight(wallA, phase: .day)
+        await vm.assignWallpaperToDayNight(wallB, phase: .night)
+        await vm.assignWallpaperToLightDark(wallC, mode: .light)
+        await vm.assignWallpaperToLightDark(wallD, mode: .dark)
+        #expect(vm.dayNightConfig.dayWallpaperID == wallA.id)
+        #expect(vm.dayNightConfig.nightWallpaperID == wallB.id)
+        #expect(vm.lightDarkConfig.lightWallpaperID == wallC.id)
+        #expect(vm.lightDarkConfig.darkWallpaperID == wallD.id)
+        #expect(vm.activeToast?.kind == .success)
+
+        let invalidEqualTimes = DayNightConfig(
+            isEnabled: true,
+            dayWallpaperID: wallA.id,
+            nightWallpaperID: wallB.id,
+            dayStartMinutes: 600,
+            nightStartMinutes: 600,
+            applyToDesktop: true,
+            applyToLockScreen: false
+        )
+        let equalTimesAccepted = await vm.updateDayNightConfig(invalidEqualTimes)
+        #expect(!equalTimesAccepted)
+        #expect(vm.activeToast?.kind == .warning)
+        #expect(!vm.dayNightConfig.isEnabled)
+
+        var splitDayNight = vm.dayNightConfig
+        splitDayNight.isEnabled = true
+        splitDayNight.applyToDesktop = true
+        splitDayNight.applyToLockScreen = false
+        #expect(await vm.updateDayNightConfig(splitDayNight))
+
+        var splitLightDark = vm.lightDarkConfig
+        splitLightDark.isEnabled = true
+        splitLightDark.applyToDesktop = false
+        splitLightDark.applyToLockScreen = true
+        #expect(await vm.updateLightDarkConfig(splitLightDark))
+
+        #expect(vm.dayNightConfig.isEnabled)
+        #expect(vm.lightDarkConfig.isEnabled)
+        #expect(vm.activeScheduleCount == 2)
+        #expect(vm.desktopClaimedByScheduler == .dayNight)
+        #expect(vm.lockScreenClaimedByScheduler == .lightDark)
+        #expect(vm.activeAssignments["1"] == wallA.id)
+        #expect(vm.activeLockScreenWallpaperID == wallD.id)
+
+        harness.appearanceObserver.setModeAndNotify(.light)
+        let switchedToLight = await waitUntil {
+            vm.currentSystemAppearance == .light && vm.activeLockScreenWallpaperID == wallC.id
+        }
+        #expect(switchedToLight)
+        #expect(vm.activeAssignments["1"] == wallA.id)
+
+        var claimBothDayNight = vm.dayNightConfig
+        claimBothDayNight.applyToDesktop = true
+        claimBothDayNight.applyToLockScreen = true
+        #expect(await vm.updateDayNightConfig(claimBothDayNight))
+        #expect(!vm.lightDarkConfig.isEnabled)
+        #expect(!vm.lightDarkConfig.applyToLockScreen)
+        #expect(vm.lockScreenClaimedByScheduler == .dayNight)
+        #expect(vm.activeLockScreenWallpaperID == wallA.id)
+        #expect(vm.activeScheduleCount == 1)
+        #expect(vm.activeToast?.kind == .info)
+
+        let playlist = try #require(await vm.createPlaylist(name: "Delete Pruning", wallpaperIDs: [wallA.id, wallB.id]))
+        await vm.deleteWallpaper(wallA)
+
+        #expect(vm.playlists.first(where: { $0.id == playlist.id })?.wallpaperIDs == [wallB.id])
+        #expect(vm.dayNightConfig.dayWallpaperID == nil)
+        #expect(vm.dayNightConfig.nightWallpaperID == wallB.id)
+
+        await vm.shutdownAndWait()
+        #expect(!vm.isBootstrapped)
+        #expect(vm.loadingState == .idle)
+        #expect(vm.playlists.isEmpty)
+        #expect(!vm.hasAnyActivePlaylist)
+        #expect(vm.activeScheduleCount == 0)
+        #expect(vm.dayNightConfig == .default)
+        #expect(vm.lightDarkConfig == .default)
+        #expect(vm.currentDayNightPhase == nil)
+        #expect(vm.desktopClaimedByScheduler == nil)
+        #expect(vm.lockScreenClaimedByScheduler == nil)
+        #expect(!harness.wakeObserver.isObserving())
+        #expect(!harness.appearanceObserver.isObserving())
+        #expect(harness.sleeper.activeWaiterCount() == 0)
+    }
+
+    @Test("PR 4 reusable playlist and schedule components lay out cleanly in NSHostingView")
+    func testPlaylistAndScheduleComponentsRenderCleanlyInsideNSHostingView() async throws {
+        let harness = try makeAutomationHarness()
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        let vm = harness.viewModel
+        let sample = try #require(vm.availableItems.first)
+        let existingPlaylist = try #require(await vm.createPlaylist(name: "Ambient Set", wallpaperIDs: [sample.id]))
+
+        func assertLayoutsCleanly<V: View>(_ view: V, size: CGSize) {
+            let hostingView = NSHostingView(
+                rootView: AnyView(view.frame(width: size.width, height: size.height))
+            )
+            hostingView.frame = NSRect(origin: .zero, size: size)
+            hostingView.layoutSubtreeIfNeeded()
+            #expect(hostingView.fittingSize.width > 0)
+            #expect(hostingView.fittingSize.height > 0)
+            #expect(hostingView.bounds.size == size)
+
+            hostingView.rootView = AnyView(EmptyView())
+            hostingView.layoutSubtreeIfNeeded()
+        }
+
+        assertLayoutsCleanly(CreatePlaylistSheet(viewModel: vm, initialWallpaperIDs: [sample.id]), size: CGSize(width: 420, height: 340))
+        assertLayoutsCleanly(CreatePlaylistSheet(viewModel: vm, existingPlaylist: existingPlaylist), size: CGSize(width: 420, height: 240))
+        assertLayoutsCleanly(AddToPlaylistPopover(item: sample, viewModel: vm, iconOnly: false), size: CGSize(width: 220, height: 60))
+        assertLayoutsCleanly(AddToPlaylistPopover(item: sample, viewModel: vm, iconOnly: true), size: CGSize(width: 80, height: 60))
+        assertLayoutsCleanly(
+            WallpaperPickerSheet(
+                viewModel: vm,
+                title: "Add Wallpapers",
+                mode: .multiple(excludedIDs: [], onConfirm: { _ in })
+            ),
+            size: CGSize(width: 640, height: 540)
+        )
+        assertLayoutsCleanly(
+            WallpaperPickerSheet(
+                viewModel: vm,
+                title: "Choose Day Wallpaper",
+                mode: .single(selectedID: sample.id, onSelect: { _ in })
+            ),
+            size: CGSize(width: 640, height: 540)
+        )
+        assertLayoutsCleanly(
+            ScrollView(.vertical) {
+                AutomationSchedulesSection(viewModel: vm)
+                    .padding(20)
+            },
+            size: CGSize(width: 900, height: 620)
+        )
+        assertLayoutsCleanly(
+            ScrollView(.vertical) {
+                AutomationSchedulesSection(viewModel: vm)
+                    .padding(20)
+            },
+            size: CGSize(width: 1240, height: 820)
+        )
+        assertLayoutsCleanly(
+            PlaylistsView(viewModel: vm, initialSection: .playlists),
+            size: CGSize(width: 900, height: 620)
+        )
+        assertLayoutsCleanly(
+            PlaylistsView(viewModel: vm, initialSection: .schedules),
+            size: CGSize(width: 900, height: 620)
+        )
+        assertLayoutsCleanly(
+            PlaylistsView(viewModel: vm, initialSection: .playlists),
+            size: CGSize(width: 1240, height: 820)
+        )
+        assertLayoutsCleanly(
+            PlaylistsView(viewModel: vm, initialSection: .schedules),
+            size: CGSize(width: 1240, height: 820)
+        )
+
+        await vm.shutdownAndWait()
+    }
+
+    @Test("Resuming manual pause while scheduler claims target reports paused toast and PlaylistsView renders long combined status cleanly at 900x620")
+    func testResumeManualPauseWhileScheduleClaimsTargetAndLongCombinedStatusRender() async throws {
+        let harness = try makeAutomationHarness(hour: 10, minute: 0)
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        let vm = harness.viewModel
+        let available = vm.availableItems
+        #expect(available.count >= 4)
+
+        let wallA = available[0]
+        let wallB = available[1]
+        let wallC = available[2]
+        let wallD = available[3]
+
+        let desktopPlaylist = try #require(await vm.createPlaylist(
+            name: "Desktop Rotation",
+            wallpaperIDs: [wallA.id, wallB.id]
+        ))
+        await vm.activatePlaylist(desktopPlaylist.id, for: .desktopOnly)
+        await vm.apply(wallC, target: .allDisplays)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isDesktopPausedByManualApply == true)
+
+        let desktopSchedule = DayNightConfig(
+            isEnabled: true,
+            dayWallpaperID: wallD.id,
+            nightWallpaperID: wallB.id,
+            dayStartMinutes: 7 * 60,
+            nightStartMinutes: 19 * 60,
+            applyToDesktop: true,
+            applyToLockScreen: false
+        )
+        #expect(await vm.updateDayNightConfig(desktopSchedule))
+        #expect(vm.desktopClaimedByScheduler == .dayNight)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isDesktopPausedByScheduler == true)
+        #expect(vm.activeAssignments["1"] == wallD.id)
+
+        await vm.resumeManualPlaylistPause(slot: .desktopOnly)
+        let desktopRuntime = try #require(vm.activePlaylistSlots[.desktopOnly])
+        #expect(desktopRuntime.isDesktopPausedByManualApply == false)
+        #expect(desktopRuntime.isDesktopPausedByScheduler == true)
+        #expect(desktopRuntime.isEffectivelyRotatingDesktop == false)
+        #expect(vm.activeAssignments["1"] == wallD.id)
+        #expect(vm.activeToast?.kind == .info)
+        #expect(vm.activeToast?.message.contains("Resumed") == false)
+        #expect(vm.activeToast?.message.contains("active schedule controls Desktop") == true)
+
+        let combinedPlaylist = try #require(await vm.createPlaylist(
+            name: "Evening Ambient Landscape Collection",
+            wallpaperIDs: [wallA.id, wallB.id, wallC.id],
+            rotationInterval: .fifteenMinutes,
+            isShuffleEnabled: true
+        ))
+        await vm.activatePlaylist(combinedPlaylist.id, for: .combined)
+        await vm.apply(wallC, target: .allDisplays)
+        await vm.apply(wallB, target: .lockScreen)
+
+        let combinedRuntime = try #require(vm.activePlaylistSlots[.combined])
+        #expect(combinedRuntime.isDesktopPausedByScheduler == true)
+        #expect(combinedRuntime.isDesktopPausedByManualApply == true)
+        #expect(combinedRuntime.isLockScreenPausedByManualApply == true)
+        #expect(combinedRuntime.isLockScreenPausedByScheduler == false)
+
+        for size in [CGSize(width: 900, height: 620), CGSize(width: 1240, height: 820)] {
+            let hostingView = NSHostingView(
+                rootView: AnyView(
+                    PlaylistsView(viewModel: vm, initialSection: .playlists)
+                        .frame(width: size.width, height: size.height)
+                )
+            )
+            hostingView.frame = NSRect(origin: .zero, size: size)
+            hostingView.layoutSubtreeIfNeeded()
+            #expect(hostingView.fittingSize.width > 0)
+            #expect(hostingView.fittingSize.height > 0)
+            #expect(hostingView.fittingSize.width <= size.width)
+            #expect(hostingView.bounds.size == size)
+
+            hostingView.rootView = AnyView(EmptyView())
+            hostingView.layoutSubtreeIfNeeded()
+        }
+
+        await vm.shutdownAndWait()
     }
 }

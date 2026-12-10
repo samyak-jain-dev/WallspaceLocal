@@ -130,16 +130,17 @@ struct RootShellView: View {
 
     private var topNavigationBar: some View {
         ViewThatFits(in: .horizontal) {
-            navigationBarRow(compact: false, showBrandTitle: true)
-            navigationBarRow(compact: true, showBrandTitle: true)
-            navigationBarRow(compact: true, showBrandTitle: false)
+            navigationBarRow(compact: false, showBrandTitle: true, compactActions: false)
+            navigationBarRow(compact: true, showBrandTitle: true, compactActions: false)
+            navigationBarRow(compact: true, showBrandTitle: false, compactActions: false)
+            navigationBarRow(compact: true, showBrandTitle: false, compactActions: true)
         }
         .frame(height: 56)
         .frame(maxWidth: .infinity)
         .background(WallspaceTheme.surface)
     }
 
-    private func navigationBarRow(compact: Bool, showBrandTitle: Bool) -> some View {
+    private func navigationBarRow(compact: Bool, showBrandTitle: Bool, compactActions: Bool) -> some View {
         HStack(spacing: compact ? 10 : 16) {
             brandLockup(showTitle: showBrandTitle)
 
@@ -164,14 +165,19 @@ struct RootShellView: View {
                     lockScreenStatusPill(compact: compact)
                 }
 
-                RootSearchTriggerButton(compact: compact) {
+                RootSearchTriggerButton(compact: compact, iconOnly: compactActions) {
                     viewModel.openSearchOverlay()
                 }
 
                 Button {
                     triggerImport()
                 } label: {
-                    Label("Import", systemImage: "square.and.arrow.down")
+                    if compactActions {
+                        Image(systemName: "square.and.arrow.down")
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Label("Import", systemImage: "square.and.arrow.down")
+                    }
                 }
                 .buttonStyle(SecondaryActionButtonStyle())
                 .disabled(viewModel.loadingState != .ready)
@@ -263,6 +269,8 @@ struct RootShellView: View {
                 ExploreView(viewModel: viewModel)
             case .popular:
                 PopularView(viewModel: viewModel, onImportRequested: triggerImport)
+            case .playlists:
+                PlaylistsView(viewModel: viewModel)
             case .custom:
                 CustomView(viewModel: viewModel)
             }
@@ -350,6 +358,7 @@ private struct RootNavTabButton: View {
 
 private struct RootSearchTriggerButton: View {
     let compact: Bool
+    var iconOnly: Bool = false
     let action: () -> Void
 
     // Use State<Value> storage directly because Swift 6.4 CLT omits libSwiftUIMacros.dylib.
@@ -365,14 +374,17 @@ private struct RootSearchTriggerButton: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(WallspaceTheme.textSecondary)
+                    .frame(width: iconOnly ? 14 : nil, height: iconOnly ? 14 : nil)
                     .accessibilityHidden(true)
 
-                Text("Search")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(WallspaceTheme.textPrimary)
-                    .lineLimit(1)
+                if !iconOnly {
+                    Text("Search")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(WallspaceTheme.textPrimary)
+                        .lineLimit(1)
+                }
 
-                if !compact {
+                if !compact && !iconOnly {
                     Text("⌘K")
                         .font(.caption2.monospaced().weight(.semibold))
                         .foregroundStyle(WallspaceTheme.textSecondary)
@@ -386,8 +398,8 @@ private struct RootSearchTriggerButton: View {
                         }
                 }
             }
-            .padding(.horizontal, compact ? 10 : 12)
-            .padding(.vertical, 7)
+            .padding(.horizontal, iconOnly ? 11 : (compact ? 10 : 12))
+            .padding(.vertical, iconOnly ? 8 : 7)
             .background(isHovered ? WallspaceTheme.color(hex: 0x262A35) : WallspaceTheme.surfaceElevated)
             .clipShape(RoundedRectangle(cornerRadius: WallspaceTheme.controlRadius, style: .continuous))
             .overlay {

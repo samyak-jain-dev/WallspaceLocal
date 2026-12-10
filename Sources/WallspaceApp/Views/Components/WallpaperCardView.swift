@@ -287,6 +287,9 @@ struct WallpaperCardView: View {
                 .disabled(item.availability != .available)
                 .accessibilityLabel("Apply \(item.title)")
 
+                AddToPlaylistPopover(item: item, viewModel: viewModel, iconOnly: true)
+                    .disabled(item.availability != .available)
+
                 Button {
                     Task {
                         await viewModel.toggleLike(item)
@@ -294,6 +297,7 @@ struct WallpaperCardView: View {
                 } label: {
                     Image(systemName: item.isLiked ? "heart.fill" : "heart")
                         .foregroundStyle(item.isLiked ? WallspaceTheme.dangerText : WallspaceTheme.textSecondary)
+                        .frame(width: 14, height: 14)
                 }
                 .buttonStyle(SecondaryActionButtonStyle())
                 .accessibilityLabel(item.isLiked ? "Unlike \(item.title)" : "Like \(item.title)")
