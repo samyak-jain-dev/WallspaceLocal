@@ -604,6 +604,7 @@ final class AppViewModel {
         } catch {
             guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Bootstrap failed: \(error.localizedDescription)")
+            guard lifecycleEpoch == expectedEpoch else { return }
             loadingState = .failed(error.localizedDescription)
             showToast(kind: .error, message: "Failed to initialize library: \(error.localizedDescription)")
         }
@@ -1396,7 +1397,43 @@ final class AppViewModel {
         guard lifecycleEpoch == expectedEpoch else { return }
         await syncFromStores(preloadedSnapshot: snapshot, expectedEpoch: expectedEpoch)
         guard lifecycleEpoch == expectedEpoch else { return }
-        showToast(kind: .info, message: "Resumed \(slotLabel(for: slot)) playlist rotation.")
+        guard let updatedSlot = snapshot.activeSlots[slot] else { return }
+
+        if updatedSlot.isEffectivelyRotatingDesktop || updatedSlot.isEffectivelyRotatingLockScreen {
+            showToast(kind: .info, message: "Resumed \(slotLabel(for: slot)) playlist rotation.")
+            return
+        }
+
+        if updatedSlot.playableCount == 0 {
+            showToast(
+                kind: .info,
+                message: "Cleared manual pause for \(slotLabel(for: slot)) playlist. No playable wallpapers are available."
+            )
+            return
+        }
+
+        let pausedBySchedule = isSlotFullyPausedByScheduler(slot: slot, runtime: updatedSlot)
+        if updatedSlot.isPausedByAutoPause && pausedBySchedule {
+            showToast(
+                kind: .info,
+                message: "Cleared manual pause for \(slotLabel(for: slot)) playlist. Rotation remains paused by an active schedule and Auto-Pause."
+            )
+        } else if updatedSlot.isPausedByAutoPause {
+            showToast(
+                kind: .info,
+                message: "Cleared manual pause for \(slotLabel(for: slot)) playlist. Rotation remains paused by Auto-Pause."
+            )
+        } else if pausedBySchedule {
+            showToast(
+                kind: .info,
+                message: "Cleared manual pause for \(slotLabel(for: slot)) playlist. Rotation remains paused while an active schedule controls \(schedulerHoldTargetLabel(for: slot))."
+            )
+        } else {
+            showToast(
+                kind: .info,
+                message: "Cleared manual pause for \(slotLabel(for: slot)) playlist. Rotation remains paused."
+            )
+        }
     }
 
     @discardableResult
@@ -1605,6 +1642,28 @@ final class AppViewModel {
         case .combined: "Combined"
         case .desktopOnly: "Desktop-only"
         case .lockScreenOnly: "Lock Screen-only"
+        }
+    }
+
+    private func isSlotFullyPausedByScheduler(
+        slot: PlaylistSlot,
+        runtime: PlaylistSlotRuntimeState
+    ) -> Bool {
+        switch slot {
+        case .combined:
+            return runtime.isDesktopPausedByScheduler && runtime.isLockScreenPausedByScheduler
+        case .desktopOnly:
+            return runtime.isDesktopPausedByScheduler
+        case .lockScreenOnly:
+            return runtime.isLockScreenPausedByScheduler
+        }
+    }
+
+    private func schedulerHoldTargetLabel(for slot: PlaylistSlot) -> String {
+        switch slot {
+        case .combined: "Desktop and Lock Screen"
+        case .desktopOnly: "Desktop"
+        case .lockScreenOnly: "Lock Screen"
         }
     }
 

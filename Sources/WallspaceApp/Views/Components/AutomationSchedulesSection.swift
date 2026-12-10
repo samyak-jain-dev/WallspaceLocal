@@ -67,12 +67,12 @@ struct AutomationSchedulesSection: View {
             lightDarkCard
             arbitrationNoteCard
         }
-        .onChange(of: viewModel.dayNightConfig) { previous, updated in
-            if (previous.dayStartMinutes != updated.dayStartMinutes
-                || previous.nightStartMinutes != updated.nightStartMinutes),
-               updated.dayStartMinutes != updated.nightStartMinutes {
-                draftDayStartMinutes = updated.dayStartMinutes
-                draftNightStartMinutes = updated.nightStartMinutes
+        .onChange(of: viewModel.dayNightConfig) { oldValue, newValue in
+            let startMinutesChanged = newValue.dayStartMinutes != oldValue.dayStartMinutes
+                || newValue.nightStartMinutes != oldValue.nightStartMinutes
+            if startMinutesChanged || !areDayNightTimesEqual {
+                draftDayStartMinutes = newValue.dayStartMinutes
+                draftNightStartMinutes = newValue.nightStartMinutes
             }
         }
         .sheet(

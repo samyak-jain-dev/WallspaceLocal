@@ -974,6 +974,9 @@ private struct HomePlaylistCard: View {
 
     private var accessibilityDescription: String {
         var parts = [playlist.name, itemCountLabel, playlist.rotationInterval.label]
+        if playlist.isShuffleEnabled {
+            parts.append("Shuffle enabled")
+        }
         if let activeSlotTitle {
             parts.append("Active on \(activeSlotTitle)")
         }

@@ -1671,4 +1671,91 @@ struct AppViewModelTests {
 
         await vm.shutdownAndWait()
     }
+
+    @Test("Resuming manual pause while scheduler claims target reports paused toast and PlaylistsView renders long combined status cleanly at 900x620")
+    func testResumeManualPauseWhileScheduleClaimsTargetAndLongCombinedStatusRender() async throws {
+        let harness = try makeAutomationHarness(hour: 10, minute: 0)
+        defer {
+            harness.viewModel.shutdown()
+            try? FileManager.default.removeItem(at: harness.baseURL)
+        }
+
+        await harness.viewModel.bootstrap()
+        let vm = harness.viewModel
+        let available = vm.availableItems
+        #expect(available.count >= 4)
+
+        let wallA = available[0]
+        let wallB = available[1]
+        let wallC = available[2]
+        let wallD = available[3]
+
+        let desktopPlaylist = try #require(await vm.createPlaylist(
+            name: "Desktop Rotation",
+            wallpaperIDs: [wallA.id, wallB.id]
+        ))
+        await vm.activatePlaylist(desktopPlaylist.id, for: .desktopOnly)
+        await vm.apply(wallC, target: .allDisplays)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isDesktopPausedByManualApply == true)
+
+        let desktopSchedule = DayNightConfig(
+            isEnabled: true,
+            dayWallpaperID: wallD.id,
+            nightWallpaperID: wallB.id,
+            dayStartMinutes: 7 * 60,
+            nightStartMinutes: 19 * 60,
+            applyToDesktop: true,
+            applyToLockScreen: false
+        )
+        #expect(await vm.updateDayNightConfig(desktopSchedule))
+        #expect(vm.desktopClaimedByScheduler == .dayNight)
+        #expect(vm.activePlaylistSlots[.desktopOnly]?.isDesktopPausedByScheduler == true)
+        #expect(vm.activeAssignments["1"] == wallD.id)
+
+        await vm.resumeManualPlaylistPause(slot: .desktopOnly)
+        let desktopRuntime = try #require(vm.activePlaylistSlots[.desktopOnly])
+        #expect(desktopRuntime.isDesktopPausedByManualApply == false)
+        #expect(desktopRuntime.isDesktopPausedByScheduler == true)
+        #expect(desktopRuntime.isEffectivelyRotatingDesktop == false)
+        #expect(vm.activeAssignments["1"] == wallD.id)
+        #expect(vm.activeToast?.kind == .info)
+        #expect(vm.activeToast?.message.contains("Resumed") == false)
+        #expect(vm.activeToast?.message.contains("active schedule controls Desktop") == true)
+
+        let combinedPlaylist = try #require(await vm.createPlaylist(
+            name: "Evening Ambient Landscape Collection",
+            wallpaperIDs: [wallA.id, wallB.id, wallC.id],
+            rotationInterval: .fifteenMinutes,
+            isShuffleEnabled: true
+        ))
+        await vm.activatePlaylist(combinedPlaylist.id, for: .combined)
+        await vm.apply(wallC, target: .allDisplays)
+        await vm.apply(wallB, target: .lockScreen)
+
+        let combinedRuntime = try #require(vm.activePlaylistSlots[.combined])
+        #expect(combinedRuntime.isDesktopPausedByScheduler == true)
+        #expect(combinedRuntime.isDesktopPausedByManualApply == true)
+        #expect(combinedRuntime.isLockScreenPausedByManualApply == true)
+        #expect(combinedRuntime.isLockScreenPausedByScheduler == false)
+
+        for size in [CGSize(width: 900, height: 620), CGSize(width: 1240, height: 820)] {
+            let hostingView = NSHostingView(
+                rootView: AnyView(
+                    PlaylistsView(viewModel: vm, initialSection: .playlists)
+                        .frame(width: size.width, height: size.height)
+                )
+            )
+            hostingView.frame = NSRect(origin: .zero, size: size)
+            hostingView.layoutSubtreeIfNeeded()
+            #expect(hostingView.fittingSize.width > 0)
+            #expect(hostingView.fittingSize.height > 0)
+            #expect(hostingView.fittingSize.width <= size.width)
+            #expect(hostingView.bounds.size == size)
+
+            hostingView.rootView = AnyView(EmptyView())
+            hostingView.layoutSubtreeIfNeeded()
+        }
+
+        await vm.shutdownAndWait()
+    }
 }

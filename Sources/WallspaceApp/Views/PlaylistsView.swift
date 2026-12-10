@@ -272,7 +272,13 @@ struct PlaylistsView: View {
         let status = slotRuntimeStatus(slot: slot, playlist: playlist, runtime: runtime)
         let currentItem = viewModel.item(for: runtime?.currentWallpaperID)
         let playableCount = runtime?.playableCount ?? playableWallpaperCount(for: playlist)
-        let isManuallyPaused = isSlotManuallyPaused(slot: slot, runtime: runtime)
+        let canResume = canResumeManualPause(for: slot, runtime: runtime)
+        let disabledStepReason = stepDisabledReason(
+            for: slot,
+            playableCount: playableCount,
+            runtime: runtime
+        )
+        let canStep = canStepSlot(for: slot, playableCount: playableCount, runtime: runtime)
 
         return ViewThatFits(in: .horizontal) {
             HStack(alignment: .center, spacing: 14) {
@@ -282,12 +288,13 @@ struct PlaylistsView: View {
                     status: status,
                     currentItemTitle: currentItem?.title
                 )
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 280, maxWidth: .infinity, alignment: .leading)
 
                 activeSlotControls(
                     slot: slot,
-                    playableCount: playableCount,
-                    isManuallyPaused: isManuallyPaused
+                    canStep: canStep,
+                    disabledStepReason: disabledStepReason,
+                    canResume: canResume
                 )
             }
 
@@ -298,11 +305,13 @@ struct PlaylistsView: View {
                     status: status,
                     currentItemTitle: currentItem?.title
                 )
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 activeSlotControls(
                     slot: slot,
-                    playableCount: playableCount,
-                    isManuallyPaused: isManuallyPaused
+                    canStep: canStep,
+                    disabledStepReason: disabledStepReason,
+                    canResume: canResume
                 )
             }
         }
@@ -324,25 +333,29 @@ struct PlaylistsView: View {
         currentItemTitle: String?
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                statusBadge(
-                    title: slotDisplayTitle(for: slot),
-                    foreground: WallspaceTheme.accentReadable,
-                    background: WallspaceTheme.surfaceElevated,
-                    border: WallspaceTheme.controlBorder
-                )
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    slotHeaderIdentity(slot: slot, playlistName: playlistName)
 
-                Text(playlistName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(WallspaceTheme.textPrimary)
-                    .lineLimit(1)
+                    statusBadge(
+                        title: status.title,
+                        foreground: status.color,
+                        background: WallspaceTheme.surfaceElevated,
+                        border: WallspaceTheme.subtleBorder
+                    )
+                }
 
-                statusBadge(
-                    title: status.title,
-                    foreground: status.color,
-                    background: WallspaceTheme.surfaceElevated,
-                    border: WallspaceTheme.subtleBorder
-                )
+                VStack(alignment: .leading, spacing: 5) {
+                    slotHeaderIdentity(slot: slot, playlistName: playlistName)
+
+                    statusBadge(
+                        title: status.title,
+                        foreground: status.color,
+                        background: WallspaceTheme.surfaceElevated,
+                        border: WallspaceTheme.subtleBorder,
+                        allowsHorizontalCompression: true
+                    )
+                }
             }
 
             if let currentItemTitle {
@@ -354,12 +367,32 @@ struct PlaylistsView: View {
         }
     }
 
+    private func slotHeaderIdentity(slot: PlaylistSlot, playlistName: String) -> some View {
+        HStack(spacing: 8) {
+            statusBadge(
+                title: slotDisplayTitle(for: slot),
+                foreground: WallspaceTheme.accentReadable,
+                background: WallspaceTheme.surfaceElevated,
+                border: WallspaceTheme.controlBorder
+            )
+
+            Text(playlistName)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(WallspaceTheme.textPrimary)
+                .lineLimit(1)
+                .layoutPriority(1)
+        }
+    }
+
     private func activeSlotControls(
         slot: PlaylistSlot,
-        playableCount: Int,
-        isManuallyPaused: Bool
+        canStep: Bool,
+        disabledStepReason: String?,
+        canResume: Bool
     ) -> some View {
         let slotName = slotDisplayTitle(for: slot)
+        let previousHelp = disabledStepReason ?? "Previous"
+        let nextHelp = disabledStepReason ?? "Next"
 
         return HStack(spacing: 8) {
             Button {
@@ -371,10 +404,10 @@ struct PlaylistsView: View {
                     .frame(width: 14, height: 14)
             }
             .buttonStyle(SecondaryActionButtonStyle())
-            .disabled(playableCount == 0)
+            .disabled(!canStep)
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel("Previous wallpaper in \(slotName) playlist")
-            .help("Previous")
+            .help(previousHelp)
 
             Button {
                 Task {
@@ -385,12 +418,12 @@ struct PlaylistsView: View {
                     .frame(width: 14, height: 14)
             }
             .buttonStyle(SecondaryActionButtonStyle())
-            .disabled(playableCount == 0)
+            .disabled(!canStep)
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel("Next wallpaper in \(slotName) playlist")
-            .help("Next")
+            .help(nextHelp)
 
-            if isManuallyPaused {
+            if canResume {
                 Button {
                     Task {
                         await viewModel.resumeManualPlaylistPause(slot: slot)
@@ -431,7 +464,7 @@ struct PlaylistsView: View {
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(WallspaceTheme.textPrimary)
 
-            Text("No playlists yet. Create a playlist to rotate wallpapers automatically.")
+            Text("Create a playlist to rotate wallpapers automatically.")
                 .font(.subheadline)
                 .foregroundStyle(WallspaceTheme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -973,13 +1006,15 @@ struct PlaylistsView: View {
         }
     }
 
+    @ViewBuilder
     private func statusBadge(
         title: String,
         foreground: Color,
         background: Color,
-        border: Color
+        border: Color,
+        allowsHorizontalCompression: Bool = false
     ) -> some View {
-        Text(title)
+        let badge = Text(title)
             .font(.caption.weight(.semibold))
             .foregroundStyle(foreground)
             .lineLimit(1)
@@ -991,7 +1026,12 @@ struct PlaylistsView: View {
                 RoundedRectangle(cornerRadius: WallspaceTheme.badgeRadius, style: .continuous)
                     .strokeBorder(border, lineWidth: 1)
             }
-            .fixedSize(horizontal: true, vertical: false)
+
+        if allowsHorizontalCompression {
+            badge
+        } else {
+            badge.fixedSize(horizontal: true, vertical: false)
+        }
     }
 
     private func latestPlaylist(for playlist: WallpaperPlaylist) -> WallpaperPlaylist {
@@ -1034,19 +1074,79 @@ struct PlaylistsView: View {
         }
     }
 
-    private func isSlotManuallyPaused(
-        slot: PlaylistSlot,
+    private func canResumeManualPause(
+        for slot: PlaylistSlot,
         runtime: PlaylistSlotRuntimeState?
     ) -> Bool {
-        guard let runtime else { return false }
+        guard let runtime, runtime.playableCount > 0, !runtime.isPausedByAutoPause else {
+            return false
+        }
         switch slot {
         case .combined:
-            return runtime.isDesktopPausedByManualApply || runtime.isLockScreenPausedByManualApply
+            let desktopResumable = runtime.isDesktopPausedByManualApply && !runtime.isDesktopPausedByScheduler
+            let lockResumable = runtime.isLockScreenPausedByManualApply && !runtime.isLockScreenPausedByScheduler
+            return desktopResumable || lockResumable
         case .desktopOnly:
-            return runtime.isDesktopPausedByManualApply
+            return runtime.isDesktopPausedByManualApply && !runtime.isDesktopPausedByScheduler
         case .lockScreenOnly:
-            return runtime.isLockScreenPausedByManualApply
+            return runtime.isLockScreenPausedByManualApply && !runtime.isLockScreenPausedByScheduler
         }
+    }
+
+    private func canStepSlot(
+        for slot: PlaylistSlot,
+        playableCount: Int? = nil,
+        runtime: PlaylistSlotRuntimeState?
+    ) -> Bool {
+        let resolvedPlayableCount = playableCount ?? runtime?.playableCount ?? 0
+        return stepDisabledReason(
+            for: slot,
+            playableCount: resolvedPlayableCount,
+            runtime: runtime
+        ) == nil
+    }
+
+    private func stepDisabledReason(
+        for slot: PlaylistSlot,
+        playableCount: Int,
+        runtime: PlaylistSlotRuntimeState?
+    ) -> String? {
+        guard let runtime else {
+            guard playableCount > 0 else {
+                return "No playable wallpapers in this playlist."
+            }
+            let hasUnclaimedTarget: Bool
+            switch slot {
+            case .combined:
+                hasUnclaimedTarget = viewModel.desktopClaimedByScheduler == nil
+                    || viewModel.lockScreenClaimedByScheduler == nil
+            case .desktopOnly:
+                hasUnclaimedTarget = viewModel.desktopClaimedByScheduler == nil
+            case .lockScreenOnly:
+                hasUnclaimedTarget = viewModel.lockScreenClaimedByScheduler == nil
+            }
+            return hasUnclaimedTarget ? nil : "Paused while an active schedule controls this target."
+        }
+
+        guard runtime.playableCount > 0 else {
+            return "No playable wallpapers in this playlist."
+        }
+
+        guard !runtime.isPausedByAutoPause else {
+            return "Paused while Auto-Pause is active."
+        }
+
+        let hasUnclaimedTarget: Bool
+        switch slot {
+        case .combined:
+            hasUnclaimedTarget = !runtime.isDesktopPausedByScheduler || !runtime.isLockScreenPausedByScheduler
+        case .desktopOnly:
+            hasUnclaimedTarget = !runtime.isDesktopPausedByScheduler
+        case .lockScreenOnly:
+            hasUnclaimedTarget = !runtime.isLockScreenPausedByScheduler
+        }
+
+        return hasUnclaimedTarget ? nil : "Paused while an active schedule controls this target."
     }
 
     private struct SlotStatusPresentation {
@@ -1076,25 +1176,31 @@ struct PlaylistsView: View {
             if runtime.isEffectivelyRotatingDesktop {
                 return SlotStatusPresentation(title: "Rotating", color: WallspaceTheme.successText)
             }
-            if runtime.isDesktopPausedByManualApply {
-                return SlotStatusPresentation(title: "Paused by Manual Apply", color: WallspaceTheme.warningText)
+            if runtime.isPausedByAutoPause {
+                return SlotStatusPresentation(title: "Auto-Paused", color: WallspaceTheme.warningText)
             }
             if runtime.isDesktopPausedByScheduler {
                 return SlotStatusPresentation(title: "Paused by Schedule", color: WallspaceTheme.warningText)
             }
-            return SlotStatusPresentation(title: "Auto-Paused", color: WallspaceTheme.warningText)
+            if runtime.isDesktopPausedByManualApply {
+                return SlotStatusPresentation(title: "Paused by Manual Apply", color: WallspaceTheme.warningText)
+            }
+            return SlotStatusPresentation(title: "Paused", color: WallspaceTheme.warningText)
 
         case .lockScreenOnly:
             if runtime.isEffectivelyRotatingLockScreen {
                 return SlotStatusPresentation(title: "Rotating", color: WallspaceTheme.successText)
             }
-            if runtime.isLockScreenPausedByManualApply {
-                return SlotStatusPresentation(title: "Paused by Manual Apply", color: WallspaceTheme.warningText)
+            if runtime.isPausedByAutoPause {
+                return SlotStatusPresentation(title: "Auto-Paused", color: WallspaceTheme.warningText)
             }
             if runtime.isLockScreenPausedByScheduler {
                 return SlotStatusPresentation(title: "Paused by Schedule", color: WallspaceTheme.warningText)
             }
-            return SlotStatusPresentation(title: "Auto-Paused", color: WallspaceTheme.warningText)
+            if runtime.isLockScreenPausedByManualApply {
+                return SlotStatusPresentation(title: "Paused by Manual Apply", color: WallspaceTheme.warningText)
+            }
+            return SlotStatusPresentation(title: "Paused", color: WallspaceTheme.warningText)
 
         case .combined:
             let desktopRotating = runtime.isEffectivelyRotatingDesktop
@@ -1106,11 +1212,14 @@ struct PlaylistsView: View {
                 if runtime.isPausedByAutoPause {
                     return SlotStatusPresentation(title: "Auto-Paused", color: WallspaceTheme.warningText)
                 }
-                if runtime.isDesktopPausedByManualApply && runtime.isLockScreenPausedByManualApply {
-                    return SlotStatusPresentation(title: "Paused by Manual Apply", color: WallspaceTheme.warningText)
-                }
                 if runtime.isDesktopPausedByScheduler && runtime.isLockScreenPausedByScheduler {
                     return SlotStatusPresentation(title: "Paused by Schedule", color: WallspaceTheme.warningText)
+                }
+                if runtime.isDesktopPausedByManualApply
+                    && !runtime.isDesktopPausedByScheduler
+                    && runtime.isLockScreenPausedByManualApply
+                    && !runtime.isLockScreenPausedByScheduler {
+                    return SlotStatusPresentation(title: "Paused by Manual Apply", color: WallspaceTheme.warningText)
                 }
                 let lockText = combinedTargetStatusLabel(
                     targetName: "Lock Screen",
@@ -1158,14 +1267,14 @@ struct PlaylistsView: View {
         if isRotating {
             return "\(targetName) Rotating"
         }
-        if pausedByManualApply {
-            return "\(targetName) Paused by Manual Apply"
+        if pausedByAutoPause {
+            return "\(targetName) Auto-Paused"
         }
         if pausedByScheduler {
             return "\(targetName) Paused by Schedule"
         }
-        if pausedByAutoPause {
-            return "\(targetName) Auto-Paused"
+        if pausedByManualApply {
+            return "\(targetName) Paused by Manual Apply"
         }
         return "\(targetName) Paused"
     }

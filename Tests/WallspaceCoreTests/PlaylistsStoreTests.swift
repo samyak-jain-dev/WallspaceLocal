@@ -224,6 +224,12 @@ struct PlaylistsStoreTests {
         #expect(clearedDesktopOnly.activeDesktopOnlyPlaylistID == nil)
         #expect(clearedDesktopOnly.activeLockScreenOnlyPlaylistID == lockScreen.id)
 
+        // Activating desktop-only while lock-screen-only is already active preserves lock-screen-only.
+        let reactivatedDesktopOnly = try await store.setActivePlaylist(desktop.id, for: .desktopOnly)
+        #expect(reactivatedDesktopOnly.activeCombinedPlaylistID == nil)
+        #expect(reactivatedDesktopOnly.activeDesktopOnlyPlaylistID == desktop.id)
+        #expect(reactivatedDesktopOnly.activeLockScreenOnlyPlaylistID == lockScreen.id)
+
         // Activating lock-screen-only clears combined while preserving desktop-only.
         _ = try await store.setActivePlaylist(combined.id, for: .combined)
         _ = try await store.setActivePlaylist(desktop.id, for: .desktopOnly)
@@ -243,12 +249,18 @@ struct PlaylistsStoreTests {
         #expect(afterDeleteCombined.activeCombinedPlaylistID == nil)
         #expect(afterDeleteCombined.playlists.map(\.id) == [lockScreen.id])
 
+        let reactivatedLockOnly = try await store.setActivePlaylist(lockScreen.id, for: .lockScreenOnly)
+        #expect(reactivatedLockOnly.activeLockScreenOnlyPlaylistID == lockScreen.id)
+        let afterDeleteLockScreen = try await store.deletePlaylist(id: lockScreen.id)
+        #expect(afterDeleteLockScreen.activeLockScreenOnlyPlaylistID == nil)
+        #expect(afterDeleteLockScreen.playlists.isEmpty)
+
         let reloaded = PlaylistsStore(
             paths: paths,
             persistence: PersistenceStore(paths: paths, logger: logger)
         )
         let reloadedDoc = await reloaded.load()
-        #expect(reloadedDoc == afterDeleteCombined)
+        #expect(reloadedDoc == afterDeleteLockScreen)
     }
 
     @Test("removeDeletedWallpaper prunes deleted ID from all playlists and uses no-op fast path when absent")
