@@ -135,7 +135,8 @@ public actor LocalLibraryStore {
         category: String,
         tags: [String],
         isExclusive: Bool,
-        isLockscreenExclusive: Bool
+        isLockscreenExclusive: Bool,
+        refreshMetadata: Bool = false
     ) async throws -> WallpaperItem {
         guard let mediaKind = MediaFileSupport.mediaKind(for: fileURL) else {
             throw LocalLibraryError.unsupportedMediaType(fileURL)
@@ -144,7 +145,8 @@ public actor LocalLibraryStore {
         let canonicalFilePath = MediaFileSupport.canonicalPath(for: fileURL)
         await acquireDocumentLock()
         let initialDoc = await ensureLoadedLocked()
-        if let existing = initialDoc.items.first(where: { $0.filePath == canonicalFilePath }),
+        if !refreshMetadata,
+           let existing = initialDoc.items.first(where: { $0.filePath == canonicalFilePath }),
            existing.availability == .available {
             releaseDocumentLock()
             return existing
@@ -158,7 +160,9 @@ public actor LocalLibraryStore {
 
         var doc = await ensureLoadedLocked()
         if let existingIndex = doc.items.firstIndex(where: { $0.filePath == canonicalFilePath }) {
-            if doc.items[existingIndex].availability != .available {
+            let needsAvailabilityRestore = doc.items[existingIndex].availability != .available
+            let needsMetadataRefresh = refreshMetadata && doc.items[existingIndex].metadata != metadata
+            if needsAvailabilityRestore || needsMetadataRefresh {
                 doc.items[existingIndex].availability = .available
                 doc.items[existingIndex].metadata = metadata
                 try await saveDocumentLocked(doc)

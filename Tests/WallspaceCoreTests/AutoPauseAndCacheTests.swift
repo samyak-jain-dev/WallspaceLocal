@@ -451,5 +451,49 @@ struct AutoPauseAndCacheTests {
         )
         #expect(startersContents.count == 6)
         #expect(startersContents.allSatisfy { !$0.lastPathComponent.hasPrefix(".") })
+
+        // Force regeneration with updated dimensions refreshes catalog metadata while preserving ID and user fields.
+        let customizedTarget = try await library.updateMetadata(
+            id: initialItems[0].id,
+            title: "Custom Starter Title",
+            category: "Custom",
+            tags: ["user-tag"]
+        )
+        _ = try await library.setLiked(id: customizedTarget.id, isLiked: true)
+        _ = try await library.incrementApplyCount(id: customizedTarget.id)
+
+        let upsizedGenerator = StarterWallpaperGenerator(
+            paths: paths,
+            metadataProbe: inspector,
+            width: 320,
+            height: 180,
+            fps: 12,
+            durationSeconds: 0.3,
+            logger: logger
+        )
+        let upsizedItems = try await upsizedGenerator.ensureStartersExist(
+            registerIn: library,
+            forceRegenerate: true
+        )
+        #expect(upsizedItems.count == 6)
+        #expect(upsizedItems.map(\.id) == initialItems.map(\.id))
+
+        let refreshedFirst = try #require(upsizedItems.first)
+        let refreshedProbe = try await inspector.probe(url: URL(fileURLWithPath: refreshedFirst.filePath))
+        #expect(refreshedFirst.id == customizedTarget.id)
+        #expect(refreshedFirst.title == "Custom Starter Title")
+        #expect(refreshedFirst.category == "Custom")
+        #expect(refreshedFirst.tags == ["user-tag"])
+        #expect(refreshedFirst.isLiked == true)
+        #expect(refreshedFirst.likesCount == 1)
+        #expect(refreshedFirst.applyCount == 1)
+        #expect(refreshedFirst.metadata.width == 320)
+        #expect(refreshedFirst.metadata.height == 180)
+        #expect(refreshedFirst.metadata == refreshedProbe)
+
+        let persistedFirst = try #require((await library.allItems()).first(where: { $0.id == customizedTarget.id }))
+        #expect(persistedFirst.metadata == refreshedProbe)
+        #expect(persistedFirst.likesCount == 1)
+        #expect(persistedFirst.applyCount == 1)
     }
 }

@@ -58,7 +58,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-private enum LogFilterLevel: String, CaseIterable, Identifiable, Sendable {
+enum LogFilterLevel: String, CaseIterable, Identifiable, Sendable {
     case all
     case info
     case warning
@@ -520,7 +520,7 @@ struct SettingsView: View {
                 )
             }
             .buttonStyle(SecondaryActionButtonStyle())
-            .disabled(viewModel.watchedFolders.isEmpty || isRescanningFolders)
+            .disabled(viewModel.loadingState != .ready || viewModel.watchedFolders.isEmpty || isRescanningFolders)
             .fixedSize(horizontal: true, vertical: false)
         }
     }
@@ -609,15 +609,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Playback Speed")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(WallspaceTheme.textPrimary)
-
-                                Text("Controls live video frame rate speed across active desktop surfaces.")
-                                    .font(.caption)
-                                    .foregroundStyle(WallspaceTheme.textSecondary)
-                            }
+                            playbackSpeedLabelBlock
 
                             Spacer(minLength: 10)
 
@@ -625,9 +617,8 @@ struct SettingsView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Playback Speed")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(WallspaceTheme.textPrimary)
+                            playbackSpeedLabelBlock
+                                .fixedSize(horizontal: false, vertical: true)
 
                             playbackSpeedMenu
                         }
@@ -727,6 +718,18 @@ struct SettingsView: View {
                     lockScreenStatusRow
                 }
             }
+        }
+    }
+
+    private var playbackSpeedLabelBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Playback Speed")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(WallspaceTheme.textPrimary)
+
+            Text("Controls live video frame rate speed across active desktop surfaces.")
+                .font(.caption)
+                .foregroundStyle(WallspaceTheme.textSecondary)
         }
     }
 
@@ -1061,15 +1064,7 @@ struct SettingsView: View {
 
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Pause Below Battery Level")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(WallspaceTheme.textPrimary)
-
-                                Text("Automatically pauses on battery when charge drops below this threshold.")
-                                    .font(.caption)
-                                    .foregroundStyle(WallspaceTheme.textSecondary)
-                            }
+                            batteryThresholdLabelBlock
 
                             Spacer(minLength: 10)
 
@@ -1077,9 +1072,8 @@ struct SettingsView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Pause Below Battery Level")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(WallspaceTheme.textPrimary)
+                            batteryThresholdLabelBlock
+                                .fixedSize(horizontal: false, vertical: true)
 
                             batteryThresholdMenu(currentThreshold: settings.pauseBelowBatteryPercent, settings: settings)
                         }
@@ -1166,6 +1160,18 @@ struct SettingsView: View {
             }
             .buttonStyle(SecondaryActionButtonStyle())
             .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private var batteryThresholdLabelBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Pause Below Battery Level")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(WallspaceTheme.textPrimary)
+
+            Text("Automatically pauses on battery when charge drops below this threshold.")
+                .font(.caption)
+                .foregroundStyle(WallspaceTheme.textSecondary)
         }
     }
 
@@ -1443,18 +1449,56 @@ struct SettingsView: View {
 
     // MARK: - Logs
 
-    private var filteredLogLines: [String] {
-        let lines = viewModel.logText
+    static let maxDisplayedLogLines = 1500
+    private static let knownLogLevelTokens = ["[DEBUG]", "[INFO]", "[WARNING]", "[ERROR]"]
+
+    static func filterLogLines(_ rawLog: String, level: LogFilterLevel) -> [String] {
+        let lines = rawLog
             .split(whereSeparator: \.isNewline)
             .map(String.init)
-        guard let token = logFilterLevel.tagToken else {
+        guard let targetToken = level.tagToken else {
             return lines
         }
-        return lines.filter { $0.contains(token) }
+
+        var filtered: [String] = []
+        var isIncludingCurrentEntry = false
+
+        for line in lines {
+            if let entryLevelToken = logEntryLevelToken(for: line) {
+                isIncludingCurrentEntry = (entryLevelToken == targetToken)
+            }
+            if isIncludingCurrentEntry {
+                filtered.append(line)
+            }
+        }
+        return filtered
     }
 
-    private var filteredLogText: String {
-        filteredLogLines.joined(separator: "\n")
+    static func displayedLogTail(from matchingLines: [String]) -> (lines: [String], totalMatchingCount: Int) {
+        if matchingLines.count > maxDisplayedLogLines {
+            return (Array(matchingLines.suffix(maxDisplayedLogLines)), matchingLines.count)
+        }
+        return (matchingLines, matchingLines.count)
+    }
+
+    private static func logEntryLevelToken(for line: String) -> String? {
+        guard line.hasPrefix("["),
+              let timestampClose = line.firstIndex(of: "]") else {
+            return nil
+        }
+        let timestamp = line[line.index(after: line.startIndex)..<timestampClose]
+        guard !timestamp.isEmpty, !timestamp.contains(" ") else {
+            return nil
+        }
+        let remainder = line[timestampClose...]
+        for token in knownLogLevelTokens where remainder.hasPrefix("] \(token) [") {
+            return token
+        }
+        return nil
+    }
+
+    private var filteredLogLines: [String] {
+        Self.filterLogLines(viewModel.logText, level: logFilterLevel)
     }
 
     private var rawLogHasEntries: Bool {
@@ -1462,12 +1506,14 @@ struct SettingsView: View {
     }
 
     private var logsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let matchingLines = filteredLogLines
+
+        return VStack(alignment: .leading, spacing: 14) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .bottom, spacing: 10) {
                     logFilterControl
                     Spacer(minLength: 8)
-                    logActionButtons
+                    logActionButtons(matchingLines: matchingLines)
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -1477,14 +1523,14 @@ struct SettingsView: View {
                         refreshLogsButton
                     }
                     HStack(spacing: 8) {
-                        copyLogsButton
+                        copyLogsButton(matchingLines: matchingLines)
                         revealLogsButton
                         clearLogsButton
                     }
                 }
             }
 
-            logViewerContainer
+            logViewerContainer(matchingLines: matchingLines)
                 .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -1518,10 +1564,10 @@ struct SettingsView: View {
         }
     }
 
-    private var logActionButtons: some View {
+    private func logActionButtons(matchingLines: [String]) -> some View {
         HStack(spacing: 8) {
             refreshLogsButton
-            copyLogsButton
+            copyLogsButton(matchingLines: matchingLines)
             revealLogsButton
             clearLogsButton
         }
@@ -1540,14 +1586,14 @@ struct SettingsView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var copyLogsButton: some View {
+    private func copyLogsButton(matchingLines: [String]) -> some View {
         Button {
-            copyFilteredLogs()
+            copyFilteredLogs(matchingLines)
         } label: {
             Label("Copy", systemImage: "doc.on.doc")
         }
         .buttonStyle(SecondaryActionButtonStyle())
-        .disabled(filteredLogText.isEmpty)
+        .disabled(matchingLines.isEmpty)
         .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -1574,8 +1620,10 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private var logViewerContainer: some View {
-        let lines = filteredLogLines
+    private func logViewerContainer(matchingLines: [String]) -> some View {
+        let tail = Self.displayedLogTail(from: matchingLines)
+        let displayedText = tail.lines.joined(separator: "\n")
+        let isTruncated = tail.totalMatchingCount > tail.lines.count
 
         Group {
             if isRefreshingLogs && !rawLogHasEntries {
@@ -1607,7 +1655,7 @@ struct SettingsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(24)
-            } else if lines.isEmpty {
+            } else if tail.lines.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
                         .font(.title2)
@@ -1626,13 +1674,35 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(24)
             } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    Text(filteredLogText)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(WallspaceTheme.textPrimary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
+                VStack(spacing: 0) {
+                    if isTruncated {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(WallspaceTheme.textSecondary)
+                                .accessibilityHidden(true)
+
+                            Text("Showing most recent \(Self.maxDisplayedLogLines) of \(tail.totalMatchingCount) matching lines. Copy exports all matching lines.")
+                                .font(.caption)
+                                .foregroundStyle(WallspaceTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(WallspaceTheme.surfaceElevated)
+
+                        cardDivider
+                    }
+
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(displayedText)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(WallspaceTheme.textPrimary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                    }
                 }
             }
         }
@@ -1945,12 +2015,15 @@ struct SettingsView: View {
         await viewModel.rescanWatchedFolders()
     }
 
-    private func copyFilteredLogs() {
-        let text = filteredLogText
+    private func copyFilteredLogs(_ matchingLines: [String]) {
+        let text = matchingLines.joined(separator: "\n")
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        viewModel.presentToast(kind: .info, message: "Copied logs to clipboard.")
+        let message = matchingLines.count > Self.maxDisplayedLogLines
+            ? "Copied all \(matchingLines.count) matching log lines to clipboard."
+            : "Copied logs to clipboard."
+        viewModel.presentToast(kind: .info, message: message)
     }
 
     private func revealDirectoryOrParent(at url: URL) {

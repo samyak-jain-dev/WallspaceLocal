@@ -237,14 +237,27 @@ final class ThumbnailMenuItemView: NSView {
         loadState.cancelAll()
     }
 
+    private var interactiveCardRect: NSRect {
+        bounds.insetBy(dx: MenuBarStyle.horizontalInset, dy: MenuBarStyle.verticalInset)
+    }
+
+    override func layout() {
+        super.layout()
+        updateTrackingAreas()
+        window?.invalidateCursorRects(for: self)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let hoverTrackingArea {
             removeTrackingArea(hoverTrackingArea)
+            self.hoverTrackingArea = nil
         }
+        let cardRect = interactiveCardRect
+        guard !cardRect.isEmpty else { return }
         let area = NSTrackingArea(
-            rect: cardContainer.frame,
-            options: [.mouseEnteredAndExited, .activeAlways],
+            rect: cardRect,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -254,7 +267,9 @@ final class ThumbnailMenuItemView: NSView {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(cardContainer.frame, cursor: .pointingHand)
+        let cardRect = interactiveCardRect
+        guard !cardRect.isEmpty else { return }
+        addCursorRect(cardRect, cursor: .pointingHand)
     }
 
     override func mouseEntered(with event: NSEvent) {

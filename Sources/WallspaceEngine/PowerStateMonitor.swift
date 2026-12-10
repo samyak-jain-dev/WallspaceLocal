@@ -72,8 +72,8 @@ public final class PowerStateMonitor: PowerStateMonitoring, @unchecked Sendable 
            current.isFinite,
            maxCapacity.isFinite,
            maxCapacity > 0 {
-            let computed = Int(((current / maxCapacity) * 100.0).rounded())
-            batteryPercent = min(100, max(0, computed))
+            let rounded = ((current / maxCapacity) * 100.0).rounded()
+            batteryPercent = Int(min(100.0, max(0.0, rounded)))
         } else {
             batteryPercent = nil
         }

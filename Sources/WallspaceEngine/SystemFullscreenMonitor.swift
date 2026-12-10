@@ -119,7 +119,7 @@ private final class MainThreadDisplayGeometryCache: @unchecked Sendable {
         return snapshot
     }
 
-    func readForPoll(onPopulated: @escaping @Sendable () -> Void) -> [DisplayGeometryRecord] {
+    func readForPoll(onPopulated: @escaping @Sendable () -> Void) -> [DisplayGeometryRecord]? {
         if Thread.isMainThread {
             let snapshot = MainActor.assumeIsolated {
                 SystemFullscreenMonitor.liveDisplayGeometries()
@@ -136,7 +136,7 @@ private final class MainThreadDisplayGeometryCache: @unchecked Sendable {
         }
 
         refreshAsync(completion: onPopulated)
-        return []
+        return nil
     }
 }
 
@@ -467,9 +467,12 @@ public final class SystemFullscreenMonitor: FullscreenMonitoring, @unchecked Sen
         if let customScreenMetricsProvider {
             displays = customScreenMetricsProvider()
         } else if let liveScreenCache {
-            displays = liveScreenCache.readForPoll { [weak self] in
+            guard let cachedDisplays = liveScreenCache.readForPoll(onPopulated: { [weak self] in
                 self?.scheduleEvaluation(expectedGeneration: expectedGeneration)
+            }) else {
+                return
             }
+            displays = cachedDisplays
         } else {
             displays = []
         }

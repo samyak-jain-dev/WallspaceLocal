@@ -186,6 +186,7 @@ final class AppViewModel {
     @ObservationIgnored private var pendingAutoPauseStopTask: Task<Void, Never>?
     @ObservationIgnored private var pendingAutoPauseStopID: UUID?
     @ObservationIgnored private var lastFullscreenPausedDisplays: Set<String> = []
+    @ObservationIgnored private var isAutomationArbiterRunning = false
 
     var pendingDeepLinkCount: Int {
         pendingDeepLinks.count
@@ -793,24 +794,6 @@ final class AppViewModel {
             }
 
             refreshDisplays()
-            loadingState = .loading("Starting desktop wallpaper engine...")
-            await engine.startAndRestore()
-            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
-                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
-                    teardownRuntime(clearPendingDeepLinks: false)
-                }
-                return
-            }
-
-            let bridge = AutomationBridge(viewModel: self, expectedEpoch: expectedEpoch)
-            await automationArbiter.start(applyHandler: bridge)
-            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
-                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
-                    teardownRuntime(clearPendingDeepLinks: false)
-                }
-                return
-            }
-
             let initialPower = enableSystemMonitors ? powerMonitor.currentStatus() : .acDesktop
             let initialFullscreen = enableSystemMonitors
                 ? fullscreenMonitor.currentOccludedDisplays(includeMaximized: loadedState.autoPause.pauseOnMaximizedWindow)
@@ -830,6 +813,41 @@ final class AppViewModel {
             }
             autoPauseSnapshot = initialAutoPause
             autoPauseSettings = initialAutoPause.settings
+
+            loadingState = .loading("Starting desktop wallpaper engine...")
+            await engine.startAndRestore()
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
+
+            let initialArbiterAutoPause = autoPauseSnapshot.shouldPausePlaylists
+            let bridge = AutomationBridge(viewModel: self, expectedEpoch: expectedEpoch)
+            await automationArbiter.start(
+                applyHandler: bridge,
+                initialPausedByAutoPause: initialArbiterAutoPause
+            )
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                    teardownRuntime(clearPendingDeepLinks: false)
+                }
+                return
+            }
+            isAutomationArbiterRunning = true
+            if autoPauseSnapshot.shouldPausePlaylists != initialArbiterAutoPause {
+                let syncedSnapshot = await automationArbiter.setAutoPausePausedPlaylists(
+                    autoPauseSnapshot.shouldPausePlaylists
+                )
+                guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+                    if Task.isCancelled && lifecycleEpoch == expectedEpoch {
+                        teardownRuntime(clearPendingDeepLinks: false)
+                    }
+                    return
+                }
+                applyAutomationSnapshot(syncedSnapshot)
+            }
 
             updateFolderWatcher()
             await syncFromStores(expectedEpoch: expectedEpoch)
@@ -1424,6 +1442,7 @@ final class AppViewModel {
 
     private func teardownRuntime(clearPendingDeepLinks: Bool) {
         lifecycleEpoch &+= 1
+        isAutomationArbiterRunning = false
         folderScanTask?.cancel()
         folderScanTask = nil
         folderScanTaskID = nil
@@ -2338,11 +2357,14 @@ final class AppViewModel {
         }
         lastFullscreenPausedDisplays = snapshot.fullscreenAutoPausedDisplays
 
-        let arbiterSnapshot = await automationArbiter.setAutoPausePausedPlaylists(snapshot.shouldPausePlaylists)
-        guard lifecycleEpoch == expectedEpoch else { return }
         autoPauseSettings = snapshot.settings
         autoPauseSnapshot = snapshot
-        activePlaylistSlots = arbiterSnapshot.activeSlots
+
+        if isAutomationArbiterRunning {
+            let arbiterSnapshot = await automationArbiter.setAutoPausePausedPlaylists(snapshot.shouldPausePlaylists)
+            guard lifecycleEpoch == expectedEpoch else { return }
+            activePlaylistSlots = arbiterSnapshot.activeSlots
+        }
         onMenuBarStateChanged?()
     }
 

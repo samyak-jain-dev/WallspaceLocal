@@ -264,7 +264,8 @@ public actor StarterWallpaperGenerator {
                 category: spec.category,
                 tags: spec.tags,
                 isExclusive: spec.isExclusive,
-                isLockscreenExclusive: spec.isLockscreenExclusive
+                isLockscreenExclusive: spec.isLockscreenExclusive,
+                refreshMetadata: forceRegenerate
             )
             registeredItems.append(item)
         }

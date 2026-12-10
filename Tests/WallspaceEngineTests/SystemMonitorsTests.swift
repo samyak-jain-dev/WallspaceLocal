@@ -355,6 +355,59 @@ struct SystemMonitorsTests {
         let invalidSnapshot = PowerStateMonitor.parsePowerSources([invalidCapacitySource], isLowPowerModeEnabled: false)
         #expect(invalidSnapshot == PowerStatusSnapshot(isLowPowerModeEnabled: false, isOnBattery: true, batteryPercent: nil))
 
+        // Extreme and malformed capacities must clamp cleanly before Int conversion without trapping.
+        let hugeCapacitySource: [String: Any] = [
+            kIOPSTypeKey: kIOPSInternalBatteryType,
+            kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue,
+            kIOPSCurrentCapacityKey: 1e30,
+            kIOPSMaxCapacityKey: 1.0
+        ]
+        let hugeSnapshot = PowerStateMonitor.parsePowerSources([hugeCapacitySource], isLowPowerModeEnabled: false)
+        #expect(hugeSnapshot == PowerStatusSnapshot(isLowPowerModeEnabled: false, isOnBattery: true, batteryPercent: 100))
+
+        let negativeCapacitySource: [String: Any] = [
+            kIOPSTypeKey: kIOPSInternalBatteryType,
+            kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue,
+            kIOPSCurrentCapacityKey: -1e30,
+            kIOPSMaxCapacityKey: 1.0
+        ]
+        let negativeSnapshot = PowerStateMonitor.parsePowerSources([negativeCapacitySource], isLowPowerModeEnabled: false)
+        #expect(negativeSnapshot == PowerStatusSnapshot(isLowPowerModeEnabled: false, isOnBattery: true, batteryPercent: 0))
+
+        let overflowProductSource: [String: Any] = [
+            kIOPSTypeKey: kIOPSInternalBatteryType,
+            kIOPSPowerSourceStateKey: kIOPSACPowerValue,
+            kIOPSCurrentCapacityKey: Double.greatestFiniteMagnitude,
+            kIOPSMaxCapacityKey: 0.1
+        ]
+        let overflowProductSnapshot = PowerStateMonitor.parsePowerSources([overflowProductSource], isLowPowerModeEnabled: false)
+        #expect(overflowProductSnapshot == PowerStatusSnapshot(isLowPowerModeEnabled: false, isOnBattery: false, batteryPercent: 100))
+
+        let nonFiniteAndNegativeMaxSources: [[String: Any]] = [
+            [
+                kIOPSTypeKey: kIOPSInternalBatteryType,
+                kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue,
+                kIOPSCurrentCapacityKey: Double.infinity,
+                kIOPSMaxCapacityKey: 100.0
+            ],
+            [
+                kIOPSTypeKey: kIOPSInternalBatteryType,
+                kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue,
+                kIOPSCurrentCapacityKey: Double.nan,
+                kIOPSMaxCapacityKey: 100.0
+            ],
+            [
+                kIOPSTypeKey: kIOPSInternalBatteryType,
+                kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue,
+                kIOPSCurrentCapacityKey: 50.0,
+                kIOPSMaxCapacityKey: -10.0
+            ]
+        ]
+        for malformedSource in nonFiniteAndNegativeMaxSources {
+            let snapshot = PowerStateMonitor.parsePowerSources([malformedSource], isLowPowerModeEnabled: false)
+            #expect(snapshot == PowerStatusSnapshot(isLowPowerModeEnabled: false, isOnBattery: true, batteryPercent: nil))
+        }
+
         // Monitor lifecycle: initial emission, deduplication, notification update, stop.
         let currentBox = LockedBox<PowerStatusSnapshot>(onAC)
         let center = NotificationCenter()

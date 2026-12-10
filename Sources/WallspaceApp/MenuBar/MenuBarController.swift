@@ -333,7 +333,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             emptyItem.isEnabled = false
             submenu.addItem(emptyItem)
         } else {
-            let activeIDs = Set(viewModel.activeAssignments.values)
+            var activeIDs = Set(viewModel.activeAssignments.values)
+            if let lockScreenID = viewModel.activeLockScreenWallpaperID {
+                activeIDs.insert(lockScreenID)
+            }
             for item in recents {
                 let symbolName = item.mediaKind == .video ? "film" : "photo"
                 let menuItem = makeActionItem(title: item.title, symbolName: symbolName) { [weak self] in

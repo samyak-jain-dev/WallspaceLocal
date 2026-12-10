@@ -132,6 +132,7 @@ private final class FakeWallpaperSurface: WallpaperSurfaceControlling {
     private(set) var currentContent: WallpaperSurfaceContent = .none
     private(set) var isPaused: Bool = false
     private(set) var desiredPlaybackRate: Float = 1.0
+    private(set) var displayVideoPausedHistory: [Bool] = []
 
     init(display: DisplayDescriptor) {
         self.displayID = display.displayID
@@ -151,6 +152,7 @@ private final class FakeWallpaperSurface: WallpaperSurfaceControlling {
     ) {
         desiredPlaybackRate = playbackRate
         isPaused = paused
+        displayVideoPausedHistory.append(paused)
         currentContent = .video(url)
     }
 
@@ -2688,6 +2690,13 @@ struct AppViewModelTests {
         controller.controlsRowView.layoutSubtreeIfNeeded()
         #expect(controller.thumbnailView.bounds.size == CGSize(width: 268, height: 156))
         #expect(controller.controlsRowView.bounds.size == CGSize(width: 268, height: 48))
+        let expectedCardRect = controller.thumbnailView.bounds.insetBy(
+            dx: MenuBarStyle.horizontalInset,
+            dy: MenuBarStyle.verticalInset
+        )
+        #expect(controller.thumbnailView.trackingAreas.contains { area in
+            area.rect == expectedCardRect && area.options.contains(.inVisibleRect)
+        })
 
         #expect(!controller.thumbnailView.isShowingEmptyFallback)
         #expect(controller.thumbnailView.displayedTitleText == video1.title)
@@ -2807,6 +2816,15 @@ struct AppViewModelTests {
 
         controller.menuDidClose(controller.menu)
         #expect(!controller.thumbnailView.hasPendingLoad)
+
+        // Wallpaper active solely on Lock Screen shows checked state in Recents submenu.
+        let lockOnlyItem = try #require(videos.dropFirst(2).first)
+        await vm.apply(lockOnlyItem, target: .lockScreen)
+        controller.rebuildMenu()
+        let lockRecentsSubmenu = try #require(controller.menu.item(withTitle: "Recents")?.submenu)
+        #expect(!vm.activeAssignments.values.contains(lockOnlyItem.id))
+        #expect(vm.activeLockScreenWallpaperID == lockOnlyItem.id)
+        #expect(lockRecentsSubmenu.item(withTitle: lockOnlyItem.title)?.state == .on)
 
         await vm.shutdownAndWait()
         controller.rebuildMenu()
@@ -2995,6 +3013,7 @@ struct AppViewModelTests {
         }
 
         let settingsSizes = [
+            CGSize(width: 360, height: 500),
             CGSize(width: 680, height: 500),
             CGSize(width: 760, height: 580)
         ]
@@ -3018,5 +3037,181 @@ struct AppViewModelTests {
         }
 
         await vm.shutdownAndWait()
+    }
+
+    @Test("Launching already auto-paused starts surfaces paused and suppresses initial playlist rotation")
+    func testBootstrapStartsSurfacesPausedAndSuppressesInitialPlaylistRotation() async throws {
+        // Phase 1: Initial Low Power Mode + pausePlaylistsOnAutoPause == true.
+        do {
+            let harness = try makePR5Harness(
+                initialPowerStatus: PowerStatusSnapshot(
+                    isLowPowerModeEnabled: true,
+                    isOnBattery: false,
+                    batteryPercent: nil
+                ),
+                enableSystemMonitors: true
+            )
+            defer {
+                harness.viewModel.shutdown()
+                try? FileManager.default.removeItem(at: harness.baseURL)
+            }
+
+            let seeder = StarterWallpaperGenerator(
+                paths: harness.paths,
+                metadataProbe: MediaMetadataInspector(),
+                width: 320,
+                height: 180,
+                fps: 10,
+                durationSeconds: 0.2,
+                logger: harness.logger
+            )
+            let starters = try await seeder.ensureStartersExist(registerIn: harness.libraryStore)
+            let videos = starters.filter { $0.mediaKind == .video }
+            #expect(videos.count >= 3)
+            let savedDesktop = videos[0]
+            let playlistItemA = videos[1]
+            let playlistItemB = videos[2]
+
+            _ = try await harness.stateStore.update { state in
+                state.globalDesktopWallpaperID = savedDesktop.id
+                state.autoPause.pauseOnLowPowerMode = true
+                state.autoPause.pausePlaylistsOnAutoPause = true
+            }
+            let playlist = try await harness.playlistsStore.createPlaylist(
+                name: "Launch Low Power Mix",
+                wallpaperIDs: [playlistItemA.id, playlistItemB.id],
+                rotationInterval: .fifteenMinutes,
+                isShuffleEnabled: false
+            )
+            _ = try await harness.playlistsStore.setActivePlaylist(playlist.id, for: .desktopOnly)
+
+            let vm = harness.viewModel
+            await vm.bootstrap()
+
+            let surface1 = try #require(harness.surfaceRegistry.surface(for: "1"))
+            let surface2 = try #require(harness.surfaceRegistry.surface(for: "2"))
+            #expect(surface1.displayVideoPausedHistory == [true])
+            #expect(surface2.displayVideoPausedHistory == [true])
+            #expect(surface1.isPaused)
+            #expect(surface2.isPaused)
+            #expect(vm.isEffectivelyPausedAll)
+            #expect(vm.autoPauseSnapshot.shouldPausePlaylists)
+            #expect(vm.activeAssignments["1"] == savedDesktop.id)
+            #expect(vm.activeAssignments["2"] == savedDesktop.id)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == true)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.currentWallpaperID == nil)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.isEffectivelyRotatingDesktop == false)
+
+            // Clearing Low Power Mode resumes desktop playback and unpauses playlist rotation.
+            harness.powerMonitor.emit(.acDesktop)
+            let resumed = await waitUntil {
+                !vm.isEffectivelyPausedAll
+                    && vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == false
+            }
+            #expect(resumed)
+            #expect(!surface1.isPaused)
+            #expect(!surface2.isPaused)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.isEffectivelyRotatingDesktop == true)
+
+            await vm.shutdownAndWait()
+        }
+
+        // Phase 2: Initial fullscreen display "1" + pausePlaylistsOnAutoPause == true.
+        do {
+            let harness = try makePR5Harness(
+                initialOccludedDisplays: ["1"],
+                initialPowerStatus: .acDesktop,
+                enableSystemMonitors: true
+            )
+            defer {
+                harness.viewModel.shutdown()
+                try? FileManager.default.removeItem(at: harness.baseURL)
+            }
+
+            let seeder = StarterWallpaperGenerator(
+                paths: harness.paths,
+                metadataProbe: MediaMetadataInspector(),
+                width: 320,
+                height: 180,
+                fps: 10,
+                durationSeconds: 0.2,
+                logger: harness.logger
+            )
+            let starters = try await seeder.ensureStartersExist(registerIn: harness.libraryStore)
+            let videos = starters.filter { $0.mediaKind == .video }
+            #expect(videos.count >= 3)
+            let savedDesktop = videos[0]
+            let playlistItemA = videos[1]
+            let playlistItemB = videos[2]
+
+            _ = try await harness.stateStore.update { state in
+                state.globalDesktopWallpaperID = savedDesktop.id
+                state.autoPause.pauseOnFullscreen = true
+                state.autoPause.pausePlaylistsOnAutoPause = true
+            }
+            let playlist = try await harness.playlistsStore.createPlaylist(
+                name: "Launch Fullscreen Mix",
+                wallpaperIDs: [playlistItemA.id, playlistItemB.id],
+                rotationInterval: .fifteenMinutes,
+                isShuffleEnabled: false
+            )
+            _ = try await harness.playlistsStore.setActivePlaylist(playlist.id, for: .desktopOnly)
+
+            let vm = harness.viewModel
+            await vm.bootstrap()
+
+            let surface1 = try #require(harness.surfaceRegistry.surface(for: "1"))
+            let surface2 = try #require(harness.surfaceRegistry.surface(for: "2"))
+            #expect(surface1.displayVideoPausedHistory == [true])
+            #expect(surface2.displayVideoPausedHistory == [false])
+            #expect(surface1.isPaused)
+            #expect(!surface2.isPaused)
+            #expect(vm.autoPauseSnapshot.fullscreenAutoPausedDisplays == ["1"])
+            #expect(vm.autoPauseSnapshot.shouldPausePlaylists)
+            #expect(vm.activeAssignments["1"] == savedDesktop.id)
+            #expect(vm.activeAssignments["2"] == savedDesktop.id)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.isPausedByAutoPause == true)
+            #expect(vm.activePlaylistSlots[.desktopOnly]?.currentWallpaperID == nil)
+
+            await vm.shutdownAndWait()
+        }
+    }
+
+    @Test("SettingsView log filtering anchors level tokens, keeps continuations, and caps display tail at 1500 lines")
+    func testSettingsViewLogFilteringAnchoringAndDisplayTailCap() {
+        let rawLog = [
+            "[2026-12-10T15:00:00.000Z] [INFO] [Engine] Bootstrapped fine (unrelated text mentioning ] [ERROR] [ inside body)",
+            "[2026-12-10T15:00:01.000Z] [ERROR] [Engine] Playback failed:",
+            "continuation line 1 with details",
+            "[bracketed-detail] continuation line 2",
+            "[2026-12-10T15:00:02.000Z] [DEBUG] [Engine] Debug trace line",
+            "[2026-12-10T15:00:03.000Z] [WARNING] [Storage] Low disk cache warning"
+        ].joined(separator: "\n")
+
+        let errorLines = SettingsView.filterLogLines(rawLog, level: .error)
+        #expect(errorLines == [
+            "[2026-12-10T15:00:01.000Z] [ERROR] [Engine] Playback failed:",
+            "continuation line 1 with details",
+            "[bracketed-detail] continuation line 2"
+        ])
+
+        let infoLines = SettingsView.filterLogLines(rawLog, level: .info)
+        #expect(infoLines == [
+            "[2026-12-10T15:00:00.000Z] [INFO] [Engine] Bootstrapped fine (unrelated text mentioning ] [ERROR] [ inside body)"
+        ])
+
+        let warningLines = SettingsView.filterLogLines(rawLog, level: .warning)
+        #expect(warningLines == [
+            "[2026-12-10T15:00:03.000Z] [WARNING] [Storage] Low disk cache warning"
+        ])
+
+        let manyLines = (1...1605).map { index in
+            "[2026-12-10T15:00:00.000Z] [INFO] [Bulk] Entry \(index)"
+        }
+        let tail = SettingsView.displayedLogTail(from: manyLines)
+        #expect(tail.totalMatchingCount == 1605)
+        #expect(tail.lines.count == SettingsView.maxDisplayedLogLines)
+        #expect(tail.lines.first == "[2026-12-10T15:00:00.000Z] [INFO] [Bulk] Entry 106")
+        #expect(tail.lines.last == "[2026-12-10T15:00:00.000Z] [INFO] [Bulk] Entry 1605")
     }
 }
