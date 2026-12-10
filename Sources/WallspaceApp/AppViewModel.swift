@@ -1,8 +1,111 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Observation
 import WallspaceCore
 import WallspaceEngine
+
+private final class WorkspaceWakeObserver: SystemWakeObserving, @unchecked Sendable {
+    private let notificationCenter: NotificationCenter
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var observerToken: NSObjectProtocol?
+    private var activeHandler: (@Sendable () -> Void)?
+
+    init(notificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
+        self.notificationCenter = notificationCenter
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start(onWake: @escaping @Sendable () -> Void) {
+        let staleToken: NSObjectProtocol?
+        let startGeneration: UInt64
+
+        lock.lock()
+        generation &+= 1
+        startGeneration = generation
+        staleToken = observerToken
+        observerToken = nil
+        activeHandler = onWake
+        lock.unlock()
+
+        if let staleToken {
+            notificationCenter.removeObserver(staleToken)
+        }
+
+        let newToken = notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.notifyIfActive(expectedGeneration: startGeneration)
+        }
+
+        var shouldDiscard = false
+        lock.lock()
+        if generation == startGeneration && activeHandler != nil {
+            observerToken = newToken
+        } else {
+            shouldDiscard = true
+        }
+        lock.unlock()
+
+        if shouldDiscard {
+            notificationCenter.removeObserver(newToken)
+        }
+    }
+
+    func stop() {
+        let staleToken: NSObjectProtocol?
+
+        lock.lock()
+        generation &+= 1
+        staleToken = observerToken
+        observerToken = nil
+        activeHandler = nil
+        lock.unlock()
+
+        if let staleToken {
+            notificationCenter.removeObserver(staleToken)
+        }
+    }
+
+    private func notifyIfActive(expectedGeneration: UInt64) {
+        let handler: (@Sendable () -> Void)?
+        lock.lock()
+        handler = (generation == expectedGeneration) ? activeHandler : nil
+        lock.unlock()
+
+        // Invoke outside lock so stop() inside the callback cannot deadlock.
+        handler?()
+    }
+}
+
+@MainActor
+private final class AutomationBridge: AutomationApplyHandling {
+    private weak var viewModel: AppViewModel?
+    private let expectedEpoch: UInt64
+
+    init(viewModel: AppViewModel, expectedEpoch: UInt64) {
+        self.viewModel = viewModel
+        self.expectedEpoch = expectedEpoch
+    }
+
+    func applyAutomatedDesktop(_ item: WallpaperItem) async {
+        await viewModel?.handleAutomatedDesktopApply(item, expectedEpoch: expectedEpoch)
+    }
+
+    func applyAutomatedLockScreen(_ item: WallpaperItem) async {
+        await viewModel?.handleAutomatedLockScreenApply(item, expectedEpoch: expectedEpoch)
+    }
+
+    func automationStatusDidChange(_ snapshot: AutomationStatusSnapshot) async {
+        viewModel?.handleAutomationStatusSnapshot(snapshot, expectedEpoch: expectedEpoch)
+    }
+}
 
 private struct SplitMix64Generator: RandomNumberGenerator {
     private var state: UInt64
@@ -37,6 +140,11 @@ final class AppViewModel {
     @ObservationIgnored private let screenProvider: any ScreenProviding
     @ObservationIgnored private let monitorObserver: any MonitorObserving
     @ObservationIgnored private let engine: DesktopWallpaperEngine
+    @ObservationIgnored private let playlistsStore: PlaylistsStore
+    @ObservationIgnored private let playlistController: PlaylistPlaybackController
+    @ObservationIgnored private let dayNightScheduler: DayNightScheduler
+    @ObservationIgnored private let lightDarkController: LightDarkController
+    @ObservationIgnored private let automationArbiter: AutomationArbiter
     @ObservationIgnored private let enableFolderWatcher: Bool
 
     @ObservationIgnored private var folderWatcher: FolderWatcher?
@@ -47,6 +155,9 @@ final class AppViewModel {
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored private var folderScanTask: Task<Void, Never>?
     @ObservationIgnored private var folderScanTaskID: UUID?
+    @ObservationIgnored private var lifecycleEpoch: UInt64 = 0
+    @ObservationIgnored private var pendingArbiterStopTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingArbiterStopID: UUID?
 
     var pendingDeepLinkCount: Int {
         pendingDeepLinks.count
@@ -77,6 +188,19 @@ final class AppViewModel {
     var discoverOrderSeed: UInt64 = 1
     var isBootstrapped: Bool = false
 
+    var playlists: [WallpaperPlaylist] = []
+    var selectedPlaylistID: UUID? = nil
+    var activeCombinedPlaylistID: UUID? = nil
+    var activeDesktopOnlyPlaylistID: UUID? = nil
+    var activeLockScreenOnlyPlaylistID: UUID? = nil
+    var activePlaylistSlots: [PlaylistSlot: PlaylistSlotRuntimeState] = [:]
+    var dayNightConfig: DayNightConfig = .default
+    var lightDarkConfig: LightDarkConfig = .default
+    var currentDayNightPhase: DayNightPhase? = nil
+    var currentSystemAppearance: SystemAppearanceMode = .dark
+    var desktopClaimedByScheduler: AutomationSchedulerSource? = nil
+    var lockScreenClaimedByScheduler: AutomationSchedulerSource? = nil
+
     init(
         paths: StoragePaths,
         persistence: PersistenceStore,
@@ -92,8 +216,31 @@ final class AppViewModel {
         screenProvider: any ScreenProviding,
         monitorObserver: any MonitorObserving,
         engine: DesktopWallpaperEngine,
+        playlistsStore: PlaylistsStore? = nil,
+        playlistController: PlaylistPlaybackController? = nil,
+        dayNightScheduler: DayNightScheduler? = nil,
+        lightDarkController: LightDarkController? = nil,
+        automationArbiter: AutomationArbiter? = nil,
         enableFolderWatcher: Bool = true
     ) {
+        let resolvedPlaylistsStore = playlistsStore ?? PlaylistsStore(paths: paths, persistence: persistence)
+        let resolvedPlaylistController = playlistController ?? PlaylistPlaybackController(
+            playlistsStore: resolvedPlaylistsStore,
+            libraryStore: libraryStore,
+            logger: logger
+        )
+        let resolvedDayNightScheduler = dayNightScheduler ?? DayNightScheduler(logger: logger)
+        let resolvedLightDarkController = lightDarkController ?? LightDarkController(logger: logger)
+        let resolvedAutomationArbiter = automationArbiter ?? AutomationArbiter(
+            stateStore: stateStore,
+            playlistsStore: resolvedPlaylistsStore,
+            libraryStore: libraryStore,
+            playlistController: resolvedPlaylistController,
+            dayNightScheduler: resolvedDayNightScheduler,
+            lightDarkController: resolvedLightDarkController,
+            logger: logger
+        )
+
         self.paths = paths
         self.persistence = persistence
         self.logger = logger
@@ -108,11 +255,16 @@ final class AppViewModel {
         self.screenProvider = screenProvider
         self.monitorObserver = monitorObserver
         self.engine = engine
+        self.playlistsStore = resolvedPlaylistsStore
+        self.playlistController = resolvedPlaylistController
+        self.dayNightScheduler = resolvedDayNightScheduler
+        self.lightDarkController = resolvedLightDarkController
+        self.automationArbiter = resolvedAutomationArbiter
         self.enableFolderWatcher = enableFolderWatcher
 
         self.engine.onWarning = { [weak self] message in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.isBootstrapped || self.loadingState != .idle else { return }
                 self.activeAssignments = self.engine.activeAssignments
                 self.showToast(kind: .warning, message: message)
             }
@@ -162,6 +314,26 @@ final class AppViewModel {
             monitorObserver: monitorObserver,
             logger: logger
         )
+        let playlistsStore = PlaylistsStore(paths: paths, persistence: persistence)
+        let playlistController = PlaylistPlaybackController(
+            playlistsStore: playlistsStore,
+            libraryStore: libraryStore,
+            logger: logger
+        )
+        let dayNightScheduler = DayNightScheduler(
+            wakeObserver: WorkspaceWakeObserver(),
+            logger: logger
+        )
+        let lightDarkController = LightDarkController(logger: logger)
+        let automationArbiter = AutomationArbiter(
+            stateStore: stateStore,
+            playlistsStore: playlistsStore,
+            libraryStore: libraryStore,
+            playlistController: playlistController,
+            dayNightScheduler: dayNightScheduler,
+            lightDarkController: lightDarkController,
+            logger: logger
+        )
         return AppViewModel(
             paths: paths,
             persistence: persistence,
@@ -177,6 +349,11 @@ final class AppViewModel {
             screenProvider: screenProvider,
             monitorObserver: monitorObserver,
             engine: engine,
+            playlistsStore: playlistsStore,
+            playlistController: playlistController,
+            dayNightScheduler: dayNightScheduler,
+            lightDarkController: lightDarkController,
+            automationArbiter: automationArbiter,
             enableFolderWatcher: true
         )
     }
@@ -315,6 +492,43 @@ final class AppViewModel {
         return items.first { $0.id == fullscreenItemID }
     }
 
+    var selectedPlaylist: WallpaperPlaylist? {
+        guard let selectedPlaylistID else { return nil }
+        return playlists.first { $0.id == selectedPlaylistID }
+    }
+
+    var hasAnyActivePlaylist: Bool {
+        activeCombinedPlaylistID != nil
+            || activeDesktopOnlyPlaylistID != nil
+            || activeLockScreenOnlyPlaylistID != nil
+    }
+
+    var activeScheduleCount: Int {
+        [dayNightConfig.isEnabled, lightDarkConfig.isEnabled].filter { $0 }.count
+    }
+
+    func playlistsContaining(wallpaperID: UUID) -> [WallpaperPlaylist] {
+        playlists.filter { $0.wallpaperIDs.contains(wallpaperID) }
+    }
+
+    func item(for id: UUID?) -> WallpaperItem? {
+        guard let id else { return nil }
+        return items.first { $0.id == id }
+    }
+
+    func activeSlot(for playlistID: UUID) -> PlaylistSlot? {
+        if activeCombinedPlaylistID == playlistID {
+            return .combined
+        }
+        if activeDesktopOnlyPlaylistID == playlistID {
+            return .desktopOnly
+        }
+        if activeLockScreenOnlyPlaylistID == playlistID {
+            return .lockScreenOnly
+        }
+        return nil
+    }
+
     func bootstrap() async {
         guard !isBootstrapping else { return }
         if isBootstrapped && loadingState == .ready {
@@ -324,32 +538,55 @@ final class AppViewModel {
         isBootstrapping = true
         defer { isBootstrapping = false }
 
+        let expectedEpoch = lifecycleEpoch
+        await pendingArbiterStopTask?.value
+        guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else {
+            return
+        }
+
         loadingState = .loading("Preparing local wallpaper library...")
         do {
             try paths.ensureDirectoriesExist()
             let loadedState = await stateStore.load()
             let loadedLibrary = await libraryStore.load()
+            let loadedPlaylists = await playlistsStore.load()
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
 
             customCategories = loadedLibrary.customCategories
             watchedFolders = loadedState.watchedFolders
             recentsIDs = loadedState.recentsIDs
             playbackSpeed = loadedState.playbackSpeed
+            playlists = loadedPlaylists.playlists
+            selectedPlaylistID = loadedPlaylists.playlists.first?.id
+            activeCombinedPlaylistID = loadedPlaylists.activeCombinedPlaylistID
+            activeDesktopOnlyPlaylistID = loadedPlaylists.activeDesktopOnlyPlaylistID
+            activeLockScreenOnlyPlaylistID = loadedPlaylists.activeLockScreenOnlyPlaylistID
+            dayNightConfig = loadedState.dayNight
+            lightDarkConfig = loadedState.lightDark
 
             loadingState = .loading("Generating starter wallpapers...")
             _ = try await starterGenerator.ensureStartersExist(registerIn: libraryStore)
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
 
             if !loadedState.watchedFolders.isEmpty {
                 loadingState = .loading("Scanning watched folders...")
                 let roots = loadedState.watchedFolders.map { URL(fileURLWithPath: $0, isDirectory: true) }
                 _ = await libraryStore.scanWatchedFolders(roots)
+                guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
             }
 
             refreshDisplays()
             loadingState = .loading("Starting desktop wallpaper engine...")
             await engine.startAndRestore()
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
+
+            let bridge = AutomationBridge(viewModel: self, expectedEpoch: expectedEpoch)
+            await automationArbiter.start(applyHandler: bridge)
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
 
             updateFolderWatcher()
             await syncFromStores()
+            guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { return }
 
             isBootstrapped = true
             loadingState = .ready
@@ -357,11 +594,15 @@ final class AppViewModel {
             let queuedLinks = pendingDeepLinks
             pendingDeepLinks.removeAll()
             for url in queuedLinks {
+                guard !Task.isCancelled, lifecycleEpoch == expectedEpoch else { break }
                 await handleDeepLink(url)
             }
         } catch is CancellationError {
-            loadingState = .idle
+            if lifecycleEpoch == expectedEpoch {
+                loadingState = .idle
+            }
         } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
             await logger.log(.error, category: "AppViewModel", "Bootstrap failed: \(error.localizedDescription)")
             loadingState = .failed(error.localizedDescription)
             showToast(kind: .error, message: "Failed to initialize library: \(error.localizedDescription)")
@@ -379,15 +620,18 @@ final class AppViewModel {
                 throw WallpaperEngineError.wallpaperOffline(item.id)
             }
 
+            let snapshot: AutomationStatusSnapshot
             switch effectiveTarget {
             case .allDisplays:
                 try await engine.applyToAllDisplays(item)
                 try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
+                snapshot = await automationArbiter.handleManualApplyToAllDisplays()
                 showToast(kind: .success, message: "Applied \"\(item.title)\" to all displays.")
 
             case .display(let displayID):
                 try await engine.apply(item, toDisplay: displayID)
                 try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
+                snapshot = await automationArbiter.handleManualApplyToSingleDisplay(displayID: displayID)
                 let displayName = displays.first(where: { $0.displayID == displayID })?.localizedName
                     ?? "Display \(displayID)"
                 showToast(kind: .success, message: "Applied \"\(item.title)\" to \(displayName).")
@@ -395,11 +639,12 @@ final class AppViewModel {
             case .lockScreen:
                 _ = try await lockScreenBridge.applyLockScreen(wallpaper: item)
                 try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
+                snapshot = await automationArbiter.handleManualApplyToLockScreen()
                 showToast(kind: .success, message: "Applied \"\(item.title)\" to Lock Screen.")
             }
 
             refreshDisplays()
-            await syncFromStores()
+            await syncFromStores(preloadedSnapshot: snapshot)
         } catch is CancellationError {
             return
         } catch {
@@ -484,6 +729,8 @@ final class AppViewModel {
         }
 
         items = await libraryStore.allItems()
+        let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
+        await syncFromStores(preloadedSnapshot: snapshot)
 
         if importedCount > 0 && failedNames.isEmpty && unreadableDropCount == 0 {
             let label = importedCount == 1 ? "1 wallpaper" : "\(importedCount) wallpapers"
@@ -598,6 +845,9 @@ final class AppViewModel {
         let refreshedItems = await libraryStore.allItems()
         guard !Task.isCancelled else { return }
         items = refreshedItems
+        let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
+        guard !Task.isCancelled else { return }
+        await syncFromStores(preloadedSnapshot: snapshot)
     }
 
     func updateMetadata(
@@ -698,7 +948,8 @@ final class AppViewModel {
                 await engine.reapplyAll()
             }
 
-            await syncFromStores()
+            let snapshot = try? await automationArbiter.handleWallpaperDeleted(item.id)
+            await syncFromStores(preloadedSnapshot: snapshot)
 
             switch item.sourceKind {
             case .watchedFolder:
@@ -806,11 +1057,13 @@ final class AppViewModel {
     }
 
     func shutdown() {
+        lifecycleEpoch &+= 1
         folderScanTask?.cancel()
         folderScanTask = nil
         folderScanTaskID = nil
         toastDismissTask?.cancel()
         toastDismissTask = nil
+        activeToast = nil
         folderWatcher?.stop()
         folderWatcher = nil
         engine.stopAll()
@@ -818,17 +1071,455 @@ final class AppViewModel {
         loadingState = .idle
         needsFollowUpWatcherScan = false
         pendingDeepLinks.removeAll()
+        resetAutomationState()
+
+        let arbiter = automationArbiter
+        let previousStopTask = pendingArbiterStopTask
+        let stopID = UUID()
+        pendingArbiterStopID = stopID
+        pendingArbiterStopTask = Task { @MainActor [weak self] in
+            await previousStopTask?.value
+            await arbiter.stopAll()
+            if self?.pendingArbiterStopID == stopID {
+                self?.pendingArbiterStopTask = nil
+                self?.pendingArbiterStopID = nil
+            }
+        }
     }
 
-    private func syncFromStores() async {
-        items = await libraryStore.allItems()
-        customCategories = await libraryStore.customCategories()
+    func shutdownAndWait() async {
+        shutdown()
+        await pendingArbiterStopTask?.value
+    }
+
+    func createPlaylist(
+        name: String,
+        wallpaperIDs: [UUID] = [],
+        rotationInterval: PlaylistRotationInterval = .thirtyMinutes,
+        isShuffleEnabled: Bool = false
+    ) async -> WallpaperPlaylist? {
+        do {
+            let playlist = try await playlistsStore.createPlaylist(
+                name: name,
+                wallpaperIDs: wallpaperIDs,
+                rotationInterval: rotationInterval,
+                isShuffleEnabled: isShuffleEnabled
+            )
+            selectedPlaylistID = playlist.id
+            let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
+            await syncFromStores(preloadedSnapshot: snapshot)
+            showToast(kind: .success, message: "Created playlist \"\(playlist.name)\".")
+            return playlist
+        } catch PlaylistsStoreError.emptyName {
+            showToast(kind: .warning, message: PlaylistsStoreError.emptyName.localizedDescription)
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            await logger.log(.error, category: "AppViewModel", "Failed to create playlist: \(error.localizedDescription)")
+            showToast(kind: .error, message: "Could not create playlist: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func renamePlaylist(id: UUID, name: String) async -> Bool {
+        do {
+            let updated = try await playlistsStore.renamePlaylist(id: id, name: name)
+            let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
+            await syncFromStores(preloadedSnapshot: snapshot)
+            showToast(kind: .success, message: "Renamed playlist to \"\(updated.name)\".")
+            return true
+        } catch PlaylistsStoreError.emptyName {
+            showToast(kind: .warning, message: PlaylistsStoreError.emptyName.localizedDescription)
+            return false
+        } catch is CancellationError {
+            return false
+        } catch {
+            await logger.log(.error, category: "AppViewModel", "Failed to rename playlist \(id.uuidString): \(error.localizedDescription)")
+            showToast(kind: .error, message: "Could not rename playlist: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func deletePlaylist(id: UUID) async -> Bool {
+        let deletedName = playlists.first(where: { $0.id == id })?.name
+        do {
+            _ = try await playlistsStore.deletePlaylist(id: id)
+            if selectedPlaylistID == id {
+                selectedPlaylistID = nil
+            }
+            let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
+            await syncFromStores(preloadedSnapshot: snapshot)
+            let displayName = deletedName.map { "\"\($0)\"" } ?? "playlist"
+            showToast(kind: .info, message: "Deleted \(displayName).")
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            await logger.log(.error, category: "AppViewModel", "Failed to delete playlist \(id.uuidString): \(error.localizedDescription)")
+            showToast(kind: .error, message: "Could not delete playlist: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func toggleWallpaper(_ wallpaperID: UUID, inPlaylist playlistID: UUID) async {
+        await performPlaylistMutation(actionName: "update playlist") {
+            guard let playlist = await playlistsStore.playlist(id: playlistID) else {
+                throw PlaylistsStoreError.playlistNotFound(playlistID)
+            }
+            if playlist.wallpaperIDs.contains(wallpaperID) {
+                _ = try await playlistsStore.removeWallpaper(wallpaperID, from: playlistID)
+            } else {
+                _ = try await playlistsStore.addWallpaper(wallpaperID, to: playlistID)
+            }
+        }
+    }
+
+    func addWallpapers(_ wallpaperIDs: [UUID], toPlaylist playlistID: UUID) async {
+        guard !wallpaperIDs.isEmpty else { return }
+        var addedCount = 0
+        var playlistName = ""
+        await performPlaylistMutation(actionName: "add wallpapers to playlist") {
+            let beforeCount = await playlistsStore.playlist(id: playlistID)?.wallpaperIDs.count ?? 0
+            let updated = try await playlistsStore.addWallpapers(wallpaperIDs, to: playlistID)
+            addedCount = max(0, updated.wallpaperIDs.count - beforeCount)
+            playlistName = updated.name
+        }
+        if addedCount > 0 {
+            let label = addedCount == 1 ? "1 wallpaper" : "\(addedCount) wallpapers"
+            showToast(kind: .success, message: "Added \(label) to \"\(playlistName)\".")
+        }
+    }
+
+    func removeWallpaper(_ wallpaperID: UUID, fromPlaylist playlistID: UUID) async {
+        await performPlaylistMutation(actionName: "remove wallpaper from playlist") {
+            _ = try await playlistsStore.removeWallpaper(wallpaperID, from: playlistID)
+        }
+    }
+
+    func moveWallpaper(inPlaylist playlistID: UUID, fromIndex: Int, toIndex: Int) async {
+        await performPlaylistMutation(actionName: "reorder playlist") {
+            _ = try await playlistsStore.moveWallpaper(in: playlistID, fromIndex: fromIndex, toIndex: toIndex)
+        }
+    }
+
+    func reorderWallpapers(inPlaylist playlistID: UUID, orderedIDs: [UUID]) async {
+        await performPlaylistMutation(actionName: "reorder playlist") {
+            _ = try await playlistsStore.reorderWallpapers(in: playlistID, orderedIDs: orderedIDs)
+        }
+    }
+
+    func setPlaylistRotationInterval(_ interval: PlaylistRotationInterval, for playlistID: UUID) async {
+        await performPlaylistMutation(actionName: "update rotation interval") {
+            _ = try await playlistsStore.setRotationInterval(interval, for: playlistID)
+        }
+    }
+
+    func setPlaylistShuffleEnabled(_ enabled: Bool, for playlistID: UUID) async {
+        await performPlaylistMutation(actionName: "update shuffle mode") {
+            _ = try await playlistsStore.setShuffleEnabled(enabled, for: playlistID)
+        }
+    }
+
+    private func performPlaylistMutation(
+        actionName: String,
+        _ operation: () async throws -> Void
+    ) async {
+        do {
+            try await operation()
+            let snapshot = await automationArbiter.syncAfterLibraryOrPlaylistMutation()
+            await syncFromStores(preloadedSnapshot: snapshot)
+        } catch is CancellationError {
+            return
+        } catch {
+            await logger.log(.error, category: "AppViewModel", "Failed to \(actionName): \(error.localizedDescription)")
+            showToast(kind: .error, message: "Could not \(actionName): \(error.localizedDescription)")
+        }
+    }
+
+    func activatePlaylist(_ playlistID: UUID, for slot: PlaylistSlot) async {
+        do {
+            let snapshot = try await automationArbiter.activatePlaylist(playlistID, for: slot)
+            await syncFromStores(preloadedSnapshot: snapshot)
+            let playlistName = playlists.first(where: { $0.id == playlistID })?.name ?? "Playlist"
+            let runtime = snapshot.activeSlots[slot]
+            if let runtime, runtime.playableCount == 0 {
+                showToast(
+                    kind: .warning,
+                    message: "Activated \"\(playlistName)\" for \(slotLabel(for: slot)), but it currently has no available wallpapers."
+                )
+            } else {
+                showToast(kind: .success, message: "Started \"\(playlistName)\" for \(slotLabel(for: slot)).")
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            await logger.log(.error, category: "AppViewModel", "Failed to activate playlist \(playlistID.uuidString): \(error.localizedDescription)")
+            showToast(kind: .error, message: "Could not start playlist: \(error.localizedDescription)")
+        }
+    }
+
+    func stopPlaylistSlot(_ slot: PlaylistSlot) async {
+        do {
+            let snapshot = try await automationArbiter.stopPlaylistSlot(slot)
+            await syncFromStores(preloadedSnapshot: snapshot)
+            showToast(kind: .info, message: "Stopped \(slotLabel(for: slot)) playlist.")
+        } catch is CancellationError {
+            return
+        } catch {
+            await logger.log(.error, category: "AppViewModel", "Failed to stop playlist slot \(slot.rawValue): \(error.localizedDescription)")
+            showToast(kind: .error, message: "Could not stop playlist: \(error.localizedDescription)")
+        }
+    }
+
+    func stepNextPlaylist(slot: PlaylistSlot) async {
+        let snapshot = await automationArbiter.stepNextPlaylist(slot: slot)
+        await syncFromStores(preloadedSnapshot: snapshot)
+    }
+
+    func stepPreviousPlaylist(slot: PlaylistSlot) async {
+        let snapshot = await automationArbiter.stepPreviousPlaylist(slot: slot)
+        await syncFromStores(preloadedSnapshot: snapshot)
+    }
+
+    func resumeManualPlaylistPause(slot: PlaylistSlot) async {
+        let snapshot = await automationArbiter.resumeManualPlaylistPause(slot: slot)
+        await syncFromStores(preloadedSnapshot: snapshot)
+        showToast(kind: .info, message: "Resumed \(slotLabel(for: slot)) playlist rotation.")
+    }
+
+    @discardableResult
+    func updateDayNightConfig(_ config: DayNightConfig) async -> Bool {
+        let previousLightDark = lightDarkConfig
+        do {
+            let snapshot = try await automationArbiter.updateDayNightConfig(config)
+            await syncFromStores(preloadedSnapshot: snapshot)
+
+            if previousLightDark.isEnabled && snapshot.lightDarkConfig != previousLightDark {
+                if !snapshot.lightDarkConfig.isEnabled {
+                    showToast(
+                        kind: .info,
+                        message: "Updated Day/Night schedule. Light/Dark Switcher was turned off because it shared the same target."
+                    )
+                } else {
+                    showToast(
+                        kind: .info,
+                        message: "Updated Day/Night schedule. Light/Dark Switcher target was adjusted to avoid overlap."
+                    )
+                }
+            }
+            return true
+        } catch DayNightScheduleError.invalidStartMinutes {
+            showToast(kind: .warning, message: "Day and Night start times must be different.")
+            return false
+        } catch is CancellationError {
+            return false
+        } catch {
+            await logger.log(.error, category: "AppViewModel", "Failed to update Day/Night schedule: \(error.localizedDescription)")
+            showToast(kind: .error, message: "Could not update Day/Night schedule: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    @discardableResult
+    func updateLightDarkConfig(_ config: LightDarkConfig) async -> Bool {
+        let previousDayNight = dayNightConfig
+        do {
+            let snapshot = try await automationArbiter.updateLightDarkConfig(config)
+            await syncFromStores(preloadedSnapshot: snapshot)
+
+            if previousDayNight.isEnabled && snapshot.dayNightConfig != previousDayNight {
+                if !snapshot.dayNightConfig.isEnabled {
+                    showToast(
+                        kind: .info,
+                        message: "Updated Light/Dark Switcher. Day/Night schedule was turned off because it shared the same target."
+                    )
+                } else {
+                    showToast(
+                        kind: .info,
+                        message: "Updated Light/Dark Switcher. Day/Night schedule target was adjusted to avoid overlap."
+                    )
+                }
+            }
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            await logger.log(.error, category: "AppViewModel", "Failed to update Light/Dark switcher: \(error.localizedDescription)")
+            showToast(kind: .error, message: "Could not update Light/Dark switcher: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func assignWallpaperToDayNight(_ item: WallpaperItem, phase: DayNightPhase) async {
+        var nextConfig = await stateStore.currentState().dayNight
+        switch phase {
+        case .day:
+            nextConfig.dayWallpaperID = item.id
+        case .night:
+            nextConfig.nightWallpaperID = item.id
+        }
+        let previousLightDark = lightDarkConfig
+        guard await updateDayNightConfig(nextConfig) else {
+            return
+        }
+        let phaseLabel = phase == .day ? "Day" : "Night"
+        let exclusionSuffix = (previousLightDark.isEnabled && lightDarkConfig != previousLightDark)
+            ? " Light/Dark Switcher was adjusted to avoid overlap."
+            : ""
+        showToast(kind: .success, message: "Set \"\(item.title)\" as \(phaseLabel) wallpaper.\(exclusionSuffix)")
+    }
+
+    func assignWallpaperToLightDark(_ item: WallpaperItem, mode: SystemAppearanceMode) async {
+        var nextConfig = await stateStore.currentState().lightDark
+        switch mode {
+        case .light:
+            nextConfig.lightWallpaperID = item.id
+        case .dark:
+            nextConfig.darkWallpaperID = item.id
+        }
+        let previousDayNight = dayNightConfig
+        guard await updateLightDarkConfig(nextConfig) else {
+            return
+        }
+        let modeLabel = mode == .light ? "Light Mode" : "Dark Mode"
+        let exclusionSuffix = (previousDayNight.isEnabled && dayNightConfig != previousDayNight)
+            ? " Day/Night schedule was adjusted to avoid overlap."
+            : ""
+        showToast(kind: .success, message: "Set \"\(item.title)\" as \(modeLabel) wallpaper.\(exclusionSuffix)")
+    }
+
+    fileprivate func handleAutomatedDesktopApply(_ item: WallpaperItem, expectedEpoch: UInt64) async {
+        guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
+        do {
+            try await engine.applyToUnifiedDisplays(item)
+            guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
+            try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
+            guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
+            await syncFromStores()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(
+                .warning,
+                category: "AppViewModel",
+                "Automated desktop apply failed for \(item.id.uuidString): \(error.localizedDescription)"
+            )
+            showToast(
+                kind: .warning,
+                message: "Could not apply scheduled wallpaper \"\(item.title)\": \(error.localizedDescription)"
+            )
+        }
+    }
+
+    fileprivate func handleAutomatedLockScreenApply(_ item: WallpaperItem, expectedEpoch: UInt64) async {
+        guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
+        do {
+            _ = try await lockScreenBridge.applyLockScreen(wallpaper: item)
+            guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
+            try await collections.recordApply(wallpaperID: item.id, library: libraryStore)
+            guard lifecycleEpoch == expectedEpoch, !Task.isCancelled else { return }
+            await syncFromStores()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard lifecycleEpoch == expectedEpoch else { return }
+            await logger.log(
+                .warning,
+                category: "AppViewModel",
+                "Automated Lock Screen apply failed for \(item.id.uuidString): \(error.localizedDescription)"
+            )
+            showToast(
+                kind: .warning,
+                message: "Could not apply scheduled Lock Screen wallpaper \"\(item.title)\": \(error.localizedDescription)"
+            )
+        }
+    }
+
+    fileprivate func handleAutomationStatusSnapshot(_ snapshot: AutomationStatusSnapshot, expectedEpoch: UInt64) {
+        guard lifecycleEpoch == expectedEpoch else { return }
+        applyAutomationSnapshot(snapshot)
+    }
+
+    private func applyAutomationSnapshot(_ snapshot: AutomationStatusSnapshot) {
+        dayNightConfig = snapshot.dayNightConfig
+        lightDarkConfig = snapshot.lightDarkConfig
+        currentDayNightPhase = snapshot.currentDayNightPhase
+        currentSystemAppearance = snapshot.currentSystemAppearance
+        activePlaylistSlots = snapshot.activeSlots
+        activeCombinedPlaylistID = snapshot.activeSlots[.combined]?.playlistID
+        activeDesktopOnlyPlaylistID = snapshot.activeSlots[.desktopOnly]?.playlistID
+        activeLockScreenOnlyPlaylistID = snapshot.activeSlots[.lockScreenOnly]?.playlistID
+        desktopClaimedByScheduler = snapshot.desktopClaimedByScheduler
+        lockScreenClaimedByScheduler = snapshot.lockScreenClaimedByScheduler
+    }
+
+    private func resetAutomationState() {
+        playlists = []
+        selectedPlaylistID = nil
+        activeCombinedPlaylistID = nil
+        activeDesktopOnlyPlaylistID = nil
+        activeLockScreenOnlyPlaylistID = nil
+        activePlaylistSlots = [:]
+        dayNightConfig = .default
+        lightDarkConfig = .default
+        currentDayNightPhase = nil
+        currentSystemAppearance = .dark
+        desktopClaimedByScheduler = nil
+        lockScreenClaimedByScheduler = nil
+        activeAssignments = [:]
+        activeLockScreenWallpaperID = nil
+    }
+
+    private func slotLabel(for slot: PlaylistSlot) -> String {
+        switch slot {
+        case .combined: "Combined"
+        case .desktopOnly: "Desktop-only"
+        case .lockScreenOnly: "Lock Screen-only"
+        }
+    }
+
+    private func syncFromStores(preloadedSnapshot: AutomationStatusSnapshot? = nil) async {
+        let expectedEpoch = lifecycleEpoch
+        let loadedItems = await libraryStore.allItems()
+        let loadedCustomCategories = await libraryStore.customCategories()
         let state = await stateStore.currentState()
+        let playlistsDoc = await playlistsStore.currentDocument()
+        let lockScreenID = await lockScreenBridge.activeLockScreenWallpaperID()
+        let snapshot: AutomationStatusSnapshot
+        if let preloadedSnapshot {
+            snapshot = preloadedSnapshot
+        } else {
+            snapshot = await automationArbiter.statusSnapshot()
+        }
+        guard lifecycleEpoch == expectedEpoch else { return }
+
+        items = loadedItems
+        customCategories = loadedCustomCategories
         watchedFolders = state.watchedFolders
         recentsIDs = state.recentsIDs
         playbackSpeed = state.playbackSpeed
         activeAssignments = engine.activeAssignments
-        activeLockScreenWallpaperID = await lockScreenBridge.activeLockScreenWallpaperID()
+        activeLockScreenWallpaperID = lockScreenID
+
+        playlists = playlistsDoc.playlists
+        if let selectedPlaylistID, !playlists.contains(where: { $0.id == selectedPlaylistID }) {
+            self.selectedPlaylistID = playlists.first?.id
+        } else if selectedPlaylistID == nil {
+            self.selectedPlaylistID = playlists.first?.id
+        }
+
+        applyAutomationSnapshot(snapshot)
+        if activeCombinedPlaylistID == nil && playlistsDoc.activeCombinedPlaylistID != nil {
+            activeCombinedPlaylistID = playlistsDoc.activeCombinedPlaylistID
+        }
+        if activeDesktopOnlyPlaylistID == nil && playlistsDoc.activeDesktopOnlyPlaylistID != nil {
+            activeDesktopOnlyPlaylistID = playlistsDoc.activeDesktopOnlyPlaylistID
+        }
+        if activeLockScreenOnlyPlaylistID == nil && playlistsDoc.activeLockScreenOnlyPlaylistID != nil {
+            activeLockScreenOnlyPlaylistID = playlistsDoc.activeLockScreenOnlyPlaylistID
+        }
     }
 
     private func updateFolderWatcher() {
