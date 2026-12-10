@@ -149,6 +149,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(makeActionItem(title: "Clear Cache", symbolName: "trash") { [weak self] in
             guard let self else { return }
+            self.thumbnailView.cancelLoading()
             self.runAsyncAction {
                 await self.viewModel.clearDiskCache()
             }

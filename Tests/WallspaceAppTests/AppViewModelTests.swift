@@ -2795,6 +2795,11 @@ struct AppViewModelTests {
         #expect(vm.loginItemStatus.isEnabled)
         #expect(controller.menu.item(withTitle: "Start on Login")?.state == .on)
 
+        let video2ThumbSettled = await waitUntil {
+            !controller.thumbnailView.hasPendingLoad
+        }
+        #expect(video2ThumbSettled)
+
         let clearCacheItem = try #require(controller.menu.item(withTitle: "Clear Cache"))
         _ = clearCacheItem.target?.perform(clearCacheItem.action, with: clearCacheItem)
         await controller.waitForPendingActions()
