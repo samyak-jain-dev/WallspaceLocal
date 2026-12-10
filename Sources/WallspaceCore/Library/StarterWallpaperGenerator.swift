@@ -198,7 +198,10 @@ public actor StarterWallpaperGenerator {
         self.logger = logger
     }
 
-    public func ensureStartersExist(registerIn library: LocalLibraryStore) async throws -> [WallpaperItem] {
+    public func ensureStartersExist(
+        registerIn library: LocalLibraryStore,
+        forceRegenerate: Bool = false
+    ) async throws -> [WallpaperItem] {
         try validateConfiguration()
 
         await acquireGenerationLock()
@@ -219,7 +222,7 @@ public actor StarterWallpaperGenerator {
                 isDirectory: false
             )
 
-            if !MediaImageIO.cachedFileExists(at: destinationURL) {
+            if forceRegenerate || !MediaImageIO.cachedFileExists(at: destinationURL) {
                 let tempURL = MediaImageIO.makeTempSiblingURL(for: destinationURL)
                 defer { try? fileManager.removeItem(at: tempURL) }
 
@@ -234,7 +237,7 @@ public actor StarterWallpaperGenerator {
                         totalFrames: totalFrames
                     )
                     _ = try await metadataProbe.probe(url: tempURL)
-                    try MediaImageIO.commitTempFile(tempURL, to: destinationURL)
+                    try MediaImageIO.commitTempFile(tempURL, to: destinationURL, overwrite: forceRegenerate)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let generatorError as StarterGeneratorError {

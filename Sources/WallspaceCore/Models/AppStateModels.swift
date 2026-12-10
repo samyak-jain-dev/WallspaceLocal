@@ -57,6 +57,7 @@ public struct AppStateDocument: Sendable, Codable, Equatable {
     public var showMenuBarIcon: Bool
     public var keepRunningInMenuBar: Bool
     public var cacheAutoClearIntervalDays: Int
+    public var lastCacheAutoClearAt: Date?
     public var dayNight: DayNightConfig
     public var lightDark: LightDarkConfig
     public var autoPause: AutoPauseSettings
@@ -76,6 +77,7 @@ public struct AppStateDocument: Sendable, Codable, Equatable {
         showMenuBarIcon: Bool = true,
         keepRunningInMenuBar: Bool = true,
         cacheAutoClearIntervalDays: Int = 0,
+        lastCacheAutoClearAt: Date? = nil,
         dayNight: DayNightConfig = .default,
         lightDark: LightDarkConfig = .default,
         autoPause: AutoPauseSettings = .default,
@@ -92,6 +94,7 @@ public struct AppStateDocument: Sendable, Codable, Equatable {
         self.showMenuBarIcon = showMenuBarIcon
         self.keepRunningInMenuBar = keepRunningInMenuBar
         self.cacheAutoClearIntervalDays = cacheAutoClearIntervalDays
+        self.lastCacheAutoClearAt = lastCacheAutoClearAt
         self.dayNight = dayNight
         self.lightDark = lightDark
         self.autoPause = autoPause
